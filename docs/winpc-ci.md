@@ -54,6 +54,8 @@ PyPI公開にはLinuxとDockerが必要です。Windows runnerだけでは`pypa/
 
 変数が`true`で、リポジトリが`ToaruPen/stackchan-mcp`かつイベントが`push`または`workflow_dispatch`の場合だけ、WinPCを選びます。他のリポジトリや通常のPRではGitHub-hostedを使います。タグの検証、公開条件、権限は変更していません。
 
+Buildのpushでは、`firmware/`や`gateway/`に変更がなければ、その側のジョブを実行しません。ドキュメントだけの変更では、WinPCで動くのはSecretlintだけです。手動実行（`workflow_dispatch`）、新しいブランチのpush、force push、`build.yml`か`.github/scripts/detect-build-areas.sh`の変更では、すべてのジョブを実行します。
+
 変数を有効にした後でWinPCが停止すると、ジョブはrunner待ちになります。GitHub-hostedへの自動切り替えはありません。
 
 ## ToaruPenでの配置と起動

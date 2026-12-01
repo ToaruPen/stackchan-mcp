@@ -15,6 +15,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Skip the firmware or gateway jobs when a PR or push does not touch
+  # that side of the repository (docs, CI tweaks, the other component).
+  # Manual runs, new branches, force pushes, and edits to this workflow
+  # build everything. See .github/scripts/detect-build-areas.sh.
+  changes:
+    name: Detect changed areas
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    outputs:
+      firmware: ${{ steps.detect.outputs.firmware }}
+      gateway: ${{ steps.detect.outputs.gateway }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect changed areas
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: bash .github/scripts/detect-build-areas.sh >> "$GITHUB_OUTPUT"
+
   secretlint:
     name: Secretlint
     permissions:
@@ -43,6 +72,8 @@ jobs:
 
   firmware-build:
     name: Firmware build
+    needs: changes
+    if: needs.changes.outputs.firmware == 'true'
     runs-on: ${{ fromJSON(github.repository == 'ToaruPen/stackchan-mcp' && vars.STACKCHAN_SELF_HOSTED_CI == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '["self-hosted", "Linux", "X64", "stackchan-ci"]' || '["ubuntu-latest"]') }}
 
     steps:
@@ -85,6 +116,8 @@ jobs:
 
   firmware-host-test:
     name: Firmware host test
+    needs: changes
+    if: needs.changes.outputs.firmware == 'true'
     env:
       HOST_TEST_BUILD_NAME: firmware-host-test-${{ github.run_id }}-${{ github.run_attempt }}
     runs-on: ${{ fromJSON(github.repository == 'ToaruPen/stackchan-mcp' && vars.STACKCHAN_SELF_HOSTED_CI == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '["self-hosted", "Linux", "X64", "stackchan-ci"]' || '["ubuntu-latest"]') }}
@@ -107,6 +140,8 @@ jobs:
 
   gateway-test:
     name: Gateway test
+    needs: changes
+    if: needs.changes.outputs.gateway == 'true'
     runs-on: ${{ fromJSON(github.repository == 'ToaruPen/stackchan-mcp' && vars.STACKCHAN_SELF_HOSTED_CI == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '["self-hosted", "Linux", "X64", "stackchan-ci"]' || '["ubuntu-latest"]') }}
 
     steps:
@@ -142,6 +177,8 @@ jobs:
 
   gateway-windows-smoke:
     name: Gateway windows-smoke
+    needs: changes
+    if: needs.changes.outputs.gateway == 'true'
     runs-on: ${{ fromJSON(github.repository == 'ToaruPen/stackchan-mcp' && vars.STACKCHAN_SELF_HOSTED_CI == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '["self-hosted", "Windows", "X64", "stackchan-ci"]' || '["windows-latest"]') }}
     # Catch regressions in the Windows-only DLL bundling path
     # (`stackchan_mcp/__init__.py` arch gate + `add_dll_directory` +
