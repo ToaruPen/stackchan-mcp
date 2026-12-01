@@ -641,7 +641,9 @@ class TestGatewayLoadAvatarSetDeviceRouting(unittest.TestCase):
 
 class TestStdioDispatchSourceWiring(unittest.TestCase):
     def test_say_listen_load_avatar_set_all_forward_device_id(self) -> None:
-        src = (_GATEWAY_ROOT / "stackchan_mcp" / "stdio_server.py").read_text()
+        src = (_GATEWAY_ROOT / "stackchan_mcp" / "stdio_server.py").read_text(
+            encoding="utf-8"
+        )
         self.assertNotIn("TODO(phase2): per-device routing for voice tools", src)
 
         say_block = src[src.index('if name == "say"'):src.index('if name == "listen"')]
