@@ -46,6 +46,13 @@ documented-only.
 - Add the Soniox real-time engine (`soniox`, `SONIOX_API_KEY`). It supports
   native streaming with server-side endpoint detection, and also serves
   `listen(engine="soniox")`.
+- Voice mode no longer keeps a streaming engine's connection open all the
+  time. A local energy gate opens it only while someone is talking and
+  replays 0.5 s of pre-roll; it finishes the stream 2 s after speech, or
+  when no audio arrives. For Soniox this bills talking time only.
+  `STACKCHAN_VOICE_ALWAYS_STREAM=1` restores always-on. Soniox streams now
+  end with an empty text frame, which Soniox requires; an empty binary
+  frame left them open until a 408 idle timeout.
 - Voice mode accepts a wake name misheard by one sound (for example
   スタッフちゃん for スタックチャン; hiragana and katakana count as the same),
   and `voice_mode_status` lists the last 20 utterances with what was decided.

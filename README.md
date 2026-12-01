@@ -850,6 +850,7 @@ The same Soniox engine also works for `listen(engine="soniox")`.
 | `STACKCHAN_VOICE_MODE` | unset | `on` starts voice mode with the gateway and keeps it running across device reconnects |
 | `STACKCHAN_VOICE_STT_ENGINE` | `soniox` if `SONIOX_API_KEY` is set, else `faster-whisper` | Any registered STT engine |
 | `STACKCHAN_VOICE_STT_MODEL` | engine default | Engine-specific model |
+| `STACKCHAN_VOICE_ALWAYS_STREAM` | unset | By default a streaming engine's connection opens only while someone is talking. This is an energy gate with 0.5 s pre-roll that closes 2 s after speech, so Soniox bills only for talking time. Set `1` to keep the connection open all the time |
 | `STACKCHAN_VOICE_WAKE_WORDS` | `スタックチャン,スタックちゃん,すたっくちゃん,stackchan,stack chan` | Comma-separated names |
 | `STACKCHAN_VOICE_HOOK_URL` | unset | Receives `{"type": "voice_command", "text", "utterance", "engine", "device_id", "at"}` |
 | `STACKCHAN_VOICE_HOOK_TOKEN` | `STACKCHAN_TOKEN` | Bearer token for the hook |

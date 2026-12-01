@@ -93,9 +93,14 @@ class SonioxSession(StreamingSession):
             await self._ws.send(json.dumps({"type": "ping", "id": self._ping_id}))
 
     async def finish(self) -> None:
-        """Signal end of audio; the server flushes and then finishes."""
+        """Signal end of audio; the server flushes, sends ``finished`` and closes.
+
+        Soniox ends a stream on an empty *text* frame. An empty binary frame
+        is just an empty audio chunk and leaves the stream open (it then
+        idles out with a 408 and keeps billing until it does).
+        """
         if not self._closed:
-            await self._ws.send(b"")
+            await self._ws.send("")
 
     def _on_message(self, message: dict[str, Any]) -> list[Utterance]:
         if message.get("error_code"):

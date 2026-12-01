@@ -169,3 +169,119 @@ def test_soniox_engine_is_registered() -> None:
 
     engine = get_registry().get("soniox")
     assert engine is not None and engine.supports_streaming
+
+
+# --- gated streaming (open the engine stream only while someone talks) ------
+
+from stackchan_mcp.stt.streaming import GatedSession, VoiceGate  # noqa: E402
+
+
+def test_voice_gate_opens_on_speech_and_closes_after_hangover() -> None:
+    gate = VoiceGate(hangover_ms=600)
+    step = RATE * 60 // 1000 * 2
+
+    def run(pcm: bytes) -> list[bool]:
+        return [gate.feed(pcm[i : i + step]) for i in range(0, len(pcm), step)]
+
+    assert not any(run(silence(1000)))
+    assert run(tone(300, 8000))[-1] is True
+    states = run(silence(900))
+    assert states[0] is True and states[-1] is False
+
+
+class RecordingSession(StreamingSession):
+    def __init__(self) -> None:
+        self.sent: list[bytes] = []
+        self.finished = False
+        self.closed = False
+        self._done = asyncio.Event()
+
+    async def send_audio(self, pcm: bytes) -> None:
+        self.sent.append(pcm)
+
+    async def finish(self) -> None:
+        self.finished = True
+        self._done.set()
+
+    async def utterances(self):
+        await self._done.wait()
+        yield Utterance(text=f"heard {sum(len(p) for p in self.sent)} bytes")
+
+    async def close(self) -> None:
+        self.closed = True
+        self._done.set()
+
+
+class GateEngine(STTEngine):
+    name = "gate-engine"
+    supports_streaming = True
+
+    def __init__(self) -> None:
+        self.sessions: list[RecordingSession] = []
+
+    async def transcribe(self, pcm: bytes, **opts: Any) -> dict[str, Any]:  # pragma: no cover
+        return {"text": "", "language": None}
+
+    async def open_stream(self, **opts: Any) -> StreamingSession:
+        session = RecordingSession()
+        self.sessions.append(session)
+        return session
+
+
+async def feed(session: StreamingSession, pcm: bytes) -> None:
+    step = RATE * 60 // 1000 * 2
+    for i in range(0, len(pcm), step):
+        await session.send_audio(pcm[i : i + step])
+
+
+@pytest.mark.asyncio
+async def test_gated_session_streams_only_while_talking() -> None:
+    engine = GateEngine()
+    session = await open_utterance_stream(engine, gated=True, language="ja")
+    assert isinstance(session, GatedSession)
+
+    await feed(session, silence(3000))
+    assert engine.sessions == []  # nothing is paid for while it is quiet
+
+    await feed(session, tone(600, 8000))
+    assert len(engine.sessions) == 1 and session.streaming
+    first = engine.sessions[0]
+    # The pre-roll before the gate opened was replayed into the new stream.
+    assert sum(len(p) for p in first.sent) >= len(tone(600, 8000))
+
+    await feed(session, silence(2500))  # past the 2 s hangover
+    assert first.finished and not session.streaming
+
+    got = []
+
+    async def read_one() -> None:
+        async for u in session.utterances():
+            got.append(u.text)
+            return
+
+    await asyncio.wait_for(read_one(), timeout=2)
+    assert got and got[0].startswith("heard ")
+
+    await feed(session, tone(400, 8000))
+    assert len(engine.sessions) == 2  # next speech opens a fresh stream
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_gated_session_closes_idle_stream_on_keepalive() -> None:
+    engine = GateEngine()
+    session = GatedSession(engine, idle_close_s=0.0)
+    await feed(session, tone(600, 8000))
+    assert session.streaming
+    await session.keepalive()  # no audio since (robot speaking / device gone)
+    assert not session.streaming and engine.sessions[0].finished
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_soniox_finish_sends_empty_text_frame() -> None:
+    ws = FakeWs([])
+    session = SonioxSession(ws, language="ja")
+    await session.finish()
+    # An empty *text* frame ends a Soniox stream; b"" would be empty audio.
+    assert ws.sent == [""]

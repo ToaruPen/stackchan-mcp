@@ -98,6 +98,7 @@ def test_config_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.hook_url == "http://127.0.0.1:7872/voice"
     assert cfg.hook_token == "tok"
     opts = cfg.stream_options()
+    assert opts["gated"] is True
     assert opts["language"] == "ja"
     assert "ロボくん" in opts["terms"] and "Stack Chan" in opts["terms"]
 

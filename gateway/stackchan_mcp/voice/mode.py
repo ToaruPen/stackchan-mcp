@@ -76,6 +76,10 @@ class VoiceModeConfig:
     wake_words: tuple[str, ...] = DEFAULT_WAKE_WORDS
     follow_up_s: float = 8.0
     extra_terms: tuple[str, ...] = field(default_factory=tuple)
+    #: Keep a streaming engine's connection open all the time. Off by default:
+    #: the stream opens only while someone is talking (cloud engines such as
+    #: Soniox bill for the time a stream is open).
+    always_stream: bool = False
 
     @classmethod
     def from_env(cls) -> "VoiceModeConfig":
@@ -94,11 +98,13 @@ class VoiceModeConfig:
             language=(os.getenv("STACKCHAN_LISTEN_LANGUAGE") or "ja").strip(),
             model=(os.getenv("STACKCHAN_VOICE_STT_MODEL") or "").strip() or None,
             wake_words=words or DEFAULT_WAKE_WORDS,
+            always_stream=os.getenv("STACKCHAN_VOICE_ALWAYS_STREAM", "").strip().lower() in {"1", "on", "true", "yes"},
         )
 
     def stream_options(self) -> dict[str, Any]:
         """Uniform STT options for :func:`open_utterance_stream`."""
         opts: dict[str, Any] = {
+            "gated": not self.always_stream,
             "language": self.language or None,
             # Bias recognition towards the robot's name.
             "terms": list(dict.fromkeys([*self.wake_words, "Stack Chan", *self.extra_terms])),
@@ -131,6 +137,7 @@ class VoiceMode:
         # status
         self._capture_state = "stopped"
         self._asr_state = "disconnected"
+        self._session: Any = None
         self._frames = 0
         self._utterances = 0
         self._commands = 0
@@ -195,6 +202,11 @@ class VoiceMode:
             "engine": self._config.engine,
             "capture_state": self._capture_state,
             "asr_state": self._asr_state,
+            # Gated sessions: whether the engine stream is open right now, and
+            # how many times it was opened (each opening is billed time for
+            # cloud engines).
+            "stream_open": getattr(self._session, "streaming", None),
+            "streams_opened": getattr(self._session, "streams_opened", None),
             "wake_words": list(self._config.wake_words),
             "hook_configured": bool(self._config.hook_url),
             "armed": self._wake.armed_at(now) if now is not None else False,
@@ -308,6 +320,7 @@ class VoiceMode:
                     raise RuntimeError(f"STT engine {self._config.engine!r} is not available")
                 self._asr_state = "connecting"
                 session = await open_utterance_stream(engine, **self._config.stream_options())
+                self._session = session
                 self._asr_state = "streaming"
                 backoff = 1.0
                 pump = asyncio.create_task(self._pump_audio(session))

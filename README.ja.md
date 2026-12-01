@@ -764,6 +764,7 @@ Vosk・whisper.cpp・他のクラウドサービス等を `listen` API を変え
 | `STACKCHAN_VOICE_MODE` | 未設定 | `on` にすると、ゲートウェイの起動と同時に開始します。機体がつなぎ直しても続けます |
 | `STACKCHAN_VOICE_STT_ENGINE` | `SONIOX_API_KEY` があれば `soniox`、なければ `faster-whisper` | 登録されている任意の STT エンジン |
 | `STACKCHAN_VOICE_STT_MODEL` | エンジンの既定 | エンジンごとのモデル |
+| `STACKCHAN_VOICE_ALWAYS_STREAM` | 未設定 | 既定では、ストリーミングに対応したエンジンの接続を、話し声がする間だけ開きます。音量で判定し、話し始めの 0.5 秒前から送り、話し終えて 2 秒で閉じます。Soniox の課金は話している時間だけになります。`1` にすると、常に接続したままにします |
 | `STACKCHAN_VOICE_WAKE_WORDS` | `スタックチャン,スタックちゃん,すたっくちゃん,stackchan,stack chan` | 呼び名（カンマ区切り） |
 | `STACKCHAN_VOICE_HOOK_URL` | 未設定 | `{"type": "voice_command", "text", "utterance", "engine", "device_id", "at"}` を受け取る URL |
 | `STACKCHAN_VOICE_HOOK_TOKEN` | `STACKCHAN_TOKEN` | フックに送る Bearer トークン |
