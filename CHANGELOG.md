@@ -30,6 +30,17 @@ documented-only.
 
 ## [Unreleased]
 
+### Studio
+
+- Add StackChan Studio (`studio/`), a Tauri v2 desktop app for Windows and macOS.
+  It starts and stops the gateway daemon as a child process with Studio-managed
+  environment variables, shows the gateway log and preflight report, and edits
+  `user-defaults.toml`. It reads and writes persistent device settings and
+  exercises the head, face, LEDs, speech, and camera. It can call any MCP tool
+  from a form generated from the tool's schema, and updates firmware over Wi-Fi
+  (`upgrade_firmware`) or USB (esptool through uv). A development chat starts
+  T3 Code threads and sends messages to them through the `t3` CLI.
+
 ### Firmware
 
 - Replace the default image avatar with M5Stack's official procedural LVGL
