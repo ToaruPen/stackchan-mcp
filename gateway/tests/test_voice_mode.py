@@ -1,0 +1,109 @@
+"""Voice mode: utterance handling, engine selection and configuration."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pytest
+
+from stackchan_mcp.stt import get_registry
+from stackchan_mcp.voice import mode as voice_mode
+from stackchan_mcp.voice.mode import VoiceMode, VoiceModeConfig, default_voice_engine
+
+
+class FakeESP32:
+    def __init__(self) -> None:
+        self.device_connected = True
+        self.connection = type("Conn", (), {"session_id": "s1", "device_id": "dev-1", "tts_lock": asyncio.Lock()})()
+        self.tool_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def call_tool(self, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], None]:
+        self.tool_calls.append((name, args))
+        return {}, None
+
+
+class FakeGateway:
+    def __init__(self) -> None:
+        self.esp32 = FakeESP32()
+
+
+def make_mode(monkeypatch: pytest.MonkeyPatch) -> tuple[VoiceMode, list[str]]:
+    sent: list[str] = []
+
+    async def fake_dispatch(self: VoiceMode, command: str, utterance: str) -> None:
+        sent.append(command)
+
+    monkeypatch.setattr(VoiceMode, "_dispatch", fake_dispatch)
+    engine = next(iter(get_registry().names()))
+    return VoiceMode(FakeGateway(), VoiceModeConfig(engine=engine, hook_url="http://hook")), sent
+
+
+@pytest.mark.asyncio
+async def test_command_is_dispatched_and_face_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    mode, sent = make_mode(monkeypatch)
+    decision = await mode.handle_utterance("スタックチャン、今日の予定は？")
+    await asyncio.sleep(0)
+    assert decision.kind == "command"
+    assert sent == ["今日の予定は"]
+    assert ("self.display.set_avatar", {"face": "thinking"}) in mode._gateway.esp32.tool_calls
+    assert mode.status()["commands"] == 1
+
+
+@pytest.mark.asyncio
+async def test_utterances_while_speaking_are_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    mode, sent = make_mode(monkeypatch)
+    lock: asyncio.Lock = mode._gateway.esp32.connection.tts_lock
+    async with lock:
+        decision = await mode.handle_utterance("スタックチャン、こんにちは")
+    await asyncio.sleep(0)
+    assert decision.kind == "ignore"
+    assert sent == []
+    assert mode.status()["dropped_while_speaking"] == 1
+
+
+@pytest.mark.asyncio
+async def test_name_only_shows_surprise_then_follow_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    mode, sent = make_mode(monkeypatch)
+    assert (await mode.handle_utterance("スタックチャン")).kind == "wake"
+    assert (await mode.handle_utterance("歌って")).kind == "command"
+    await asyncio.sleep(0)
+    assert sent == ["歌って"]
+    faces = [args["face"] for name, args in mode._gateway.esp32.tool_calls if name == "self.display.set_avatar"]
+    assert faces == ["surprised", "thinking"]
+
+
+def test_unknown_engine_is_rejected() -> None:
+    with pytest.raises(ValueError, match="not available"):
+        VoiceMode(FakeGateway(), VoiceModeConfig(engine="no-such-engine"))
+
+
+def test_default_engine_follows_soniox_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SONIOX_API_KEY", raising=False)
+    monkeypatch.delenv("STACKCHAN_SONIOX_API_KEY", raising=False)
+    assert default_voice_engine() == "faster-whisper"
+    monkeypatch.setenv("SONIOX_API_KEY", "k")
+    assert default_voice_engine() == "soniox"
+
+
+def test_config_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STACKCHAN_VOICE_STT_ENGINE", "openai-whisper")
+    monkeypatch.setenv("STACKCHAN_VOICE_WAKE_WORDS", "ロボくん, スタックチャン")
+    monkeypatch.setenv("STACKCHAN_VOICE_HOOK_URL", "http://127.0.0.1:7872/voice")
+    monkeypatch.setenv("STACKCHAN_TOKEN", "tok")
+    monkeypatch.delenv("STACKCHAN_VOICE_HOOK_TOKEN", raising=False)
+    cfg = VoiceModeConfig.from_env()
+    assert cfg.engine == "openai-whisper"
+    assert cfg.wake_words == ("ロボくん", "スタックチャン")
+    assert cfg.hook_url == "http://127.0.0.1:7872/voice"
+    assert cfg.hook_token == "tok"
+    opts = cfg.stream_options()
+    assert opts["language"] == "ja"
+    assert "ロボくん" in opts["terms"] and "Stack Chan" in opts["terms"]
+
+
+@pytest.mark.asyncio
+async def test_module_api_without_mode() -> None:
+    voice_mode._mode = None
+    assert voice_mode.get_voice_mode_status() == {"active": False}
+    assert await voice_mode.stop_voice_mode() == {"active": False}

@@ -1,0 +1,477 @@
+"""Gateway-owned voice mode: always-on wake phrase over any STT engine.
+
+While active, the gateway keeps the device microphone open (like beat mode),
+decodes the inbound Opus frames and streams the PCM into a live recognition
+session from :func:`stackchan_mcp.stt.open_utterance_stream`. The session
+yields finished utterances: engines with native streaming (Soniox) decide
+where an utterance ends, batch engines (faster-whisper, OpenAI) are cut on
+silence. :class:`~stackchan_mcp.voice.wake.WakeTracker` decides whether the
+robot was addressed. A command is POSTed as JSON to ``hook_url`` for whatever
+answers it (for example a local agent that asks Claude Code and replies with
+``say``).
+
+Design notes:
+
+* The capture slot is re-armed by a watchdog whenever audio stops arriving,
+  so speech (``say``), device reconnects and gateway-started-before-device all
+  recover on their own.
+* Utterances that finish while the gateway is playing TTS are dropped, so the
+  robot does not answer itself.
+* The engine is chosen by name (``STACKCHAN_VOICE_STT_ENGINE``); nothing here
+  depends on a particular ASR backend. Cloud engines may bill for the whole
+  time the stream is open (Soniox does).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from itertools import count
+from typing import Any
+
+import aiohttp
+
+from ..audio_stream import is_recording, recording_owner, start_recording, stop_recording_if_owner
+from ..stt import get_registry, open_utterance_stream
+from ..stt.audio_utils import StreamingOpusDecoder
+from .wake import DEFAULT_WAKE_WORDS, Decision, WakeTracker
+
+logger = logging.getLogger(__name__)
+
+VOICE_MODE_OWNER_PREFIX = "voice_mode"
+OPUS_QUEUE_MAX_FRAMES = 200
+PCM_QUEUE_MAX_CHUNKS = 400
+LISTEN_RESTART_AFTER_S = 2.5
+LISTEN_RESTART_MAX_BACKOFF_S = 8.0
+ASR_KEEPALIVE_INTERVAL_S = 5.0
+ASR_RECONNECT_MAX_BACKOFF_S = 30.0
+_SET_AVATAR_TOOL = "self.display.set_avatar"
+
+_owner_counter = count(1)
+
+
+def is_voice_mode_owner(owner: str | None) -> bool:
+    return bool(owner) and str(owner).startswith(VOICE_MODE_OWNER_PREFIX)
+
+
+def default_voice_engine() -> str:
+    """Soniox when its key is configured, otherwise local faster-whisper."""
+    if (os.getenv("SONIOX_API_KEY") or os.getenv("STACKCHAN_SONIOX_API_KEY") or "").strip():
+        return "soniox"
+    return "faster-whisper"
+
+
+@dataclass
+class VoiceModeConfig:
+    engine: str = "faster-whisper"
+    hook_url: str = ""
+    hook_token: str = ""
+    language: str = "ja"
+    model: str | None = None
+    wake_words: tuple[str, ...] = DEFAULT_WAKE_WORDS
+    follow_up_s: float = 8.0
+    extra_terms: tuple[str, ...] = field(default_factory=tuple)
+
+    @classmethod
+    def from_env(cls) -> "VoiceModeConfig":
+        words = tuple(
+            w.strip() for w in os.getenv("STACKCHAN_VOICE_WAKE_WORDS", "").split(",") if w.strip()
+        )
+        return cls(
+            engine=(os.getenv("STACKCHAN_VOICE_STT_ENGINE") or "").strip() or default_voice_engine(),
+            hook_url=(os.getenv("STACKCHAN_VOICE_HOOK_URL") or "").strip(),
+            hook_token=(
+                os.getenv("STACKCHAN_VOICE_HOOK_TOKEN")
+                or os.getenv("STACKCHAN_TOKEN")
+                or os.getenv("BEARER_TOKEN")
+                or ""
+            ).strip(),
+            language=(os.getenv("STACKCHAN_LISTEN_LANGUAGE") or "ja").strip(),
+            model=(os.getenv("STACKCHAN_VOICE_STT_MODEL") or "").strip() or None,
+            wake_words=words or DEFAULT_WAKE_WORDS,
+        )
+
+    def stream_options(self) -> dict[str, Any]:
+        """Uniform STT options for :func:`open_utterance_stream`."""
+        opts: dict[str, Any] = {
+            "language": self.language or None,
+            # Bias recognition towards the robot's name.
+            "terms": list(dict.fromkeys([*self.wake_words, "Stack Chan", *self.extra_terms])),
+        }
+        if self.model:
+            opts["model"] = self.model
+        return opts
+
+
+class VoiceMode:
+    def __init__(self, gateway: Any, config: VoiceModeConfig) -> None:
+        if get_registry().get(config.engine) is None:
+            available = ", ".join(get_registry().names()) or "none"
+            raise ValueError(f"STT engine {config.engine!r} is not available (installed: {available})")
+        self._gateway = gateway
+        self._config = config
+        self._owner = f"{VOICE_MODE_OWNER_PREFIX}-{next(_owner_counter)}"
+        self._wake = WakeTracker(config.wake_words, follow_up_s=config.follow_up_s)
+        self._opus_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=OPUS_QUEUE_MAX_FRAMES)
+        self._pcm_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=PCM_QUEUE_MAX_CHUNKS)
+        self._decoder: StreamingOpusDecoder | None = None
+        self._stop_event = asyncio.Event()
+        self._tasks: list[asyncio.Task[None]] = []
+        self._background: set[asyncio.Task[None]] = set()
+        self._active = False
+        self._session_id: str | None = None
+        self._last_audio_at: float | None = None
+        self._last_listen_start_at: float | None = None
+        self._restart_backoff_s = 1.0
+        # status
+        self._capture_state = "stopped"
+        self._asr_state = "disconnected"
+        self._frames = 0
+        self._utterances = 0
+        self._commands = 0
+        self._wakes = 0
+        self._dropped_while_speaking = 0
+        self._last_utterance: str | None = None
+        self._last_command: str | None = None
+        self._last_error: str | None = None
+        self._started_wall: float | None = None
+
+    # --- lifecycle --------------------------------------------------------
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    async def start(self) -> dict[str, Any]:
+        if self._active:
+            return self.status()
+        self._decoder = StreamingOpusDecoder()
+        self._stop_event.clear()
+        self._active = True
+        self._started_wall = time.time()
+        self._tasks = [
+            asyncio.create_task(self._decode_loop(), name="stackchan-voice-decode"),
+            asyncio.create_task(self._listen_watchdog_loop(), name="stackchan-voice-watchdog"),
+            asyncio.create_task(self._asr_loop(), name="stackchan-voice-asr"),
+        ]
+        logger.info("voice mode started (engine=%s, wake=%s)", self._config.engine, ",".join(self._config.wake_words))
+        return self.status()
+
+    async def stop(self) -> dict[str, Any]:
+        if not self._active:
+            return self.status()
+        self._stop_event.set()
+        for task in [*self._tasks, *self._background]:
+            task.cancel()
+        for task in [*self._tasks, *self._background]:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._tasks = []
+        self._background.clear()
+        stop_recording_if_owner(self._owner)
+        try:
+            await asyncio.wait_for(self._send_listen_stop(), timeout=3.0)
+        except Exception as exc:  # best effort
+            logger.debug("voice mode listen.stop failed: %s", exc)
+        self._active = False
+        self._capture_state = "stopped"
+        self._asr_state = "disconnected"
+        logger.info("voice mode stopped")
+        return self.status()
+
+    def status(self) -> dict[str, Any]:
+        now = self._now_or_none()
+        return {
+            "active": self._active,
+            "engine": self._config.engine,
+            "capture_state": self._capture_state,
+            "asr_state": self._asr_state,
+            "wake_words": list(self._config.wake_words),
+            "hook_configured": bool(self._config.hook_url),
+            "armed": self._wake.armed_at(now) if now is not None else False,
+            "frames": self._frames,
+            "utterances": self._utterances,
+            "wakes": self._wakes,
+            "commands": self._commands,
+            "dropped_while_speaking": self._dropped_while_speaking,
+            "last_audio_age_ms": int((now - self._last_audio_at) * 1000)
+            if now is not None and self._last_audio_at is not None
+            else None,
+            "last_utterance": self._last_utterance,
+            "last_command": self._last_command,
+            "last_error": self._last_error,
+            "running_since": self._started_wall,
+        }
+
+    # --- device capture (mirrors beat mode) -------------------------------
+
+    def _device_connected(self) -> bool:
+        return bool(getattr(self._gateway.esp32, "device_connected", False))
+
+    async def _arm_listen(self) -> None:
+        if not self._device_connected():
+            raise RuntimeError("no device connected")
+        owner = recording_owner()
+        if is_recording() and owner != self._owner:
+            raise RuntimeError(f"audio capture is held by {owner}")
+        lock = getattr(self._gateway.esp32, "listen_lock", None)
+        if lock is None:
+            await self._arm_listen_unlocked()
+            return
+        async with lock:
+            await self._arm_listen_unlocked()
+
+    async def _arm_listen_unlocked(self) -> None:
+        connection = self._gateway.esp32.connection
+        session_id = getattr(connection, "session_id", "") if connection else ""
+        if self._session_id is not None and self._session_id != session_id:
+            self._decoder = StreamingOpusDecoder()
+            self._drain(self._opus_queue)
+        start_recording(session_id, owner=self._owner, frame_hook=self._enqueue_opus, buffer_frames=False)
+        await self._gateway.esp32.send_listen_state("start", mode="manual")
+        self._session_id = session_id
+        self._last_listen_start_at = asyncio.get_running_loop().time()
+        self._capture_state = "listening"
+
+    async def _send_listen_stop(self) -> None:
+        if not self._device_connected():
+            return
+        lock = getattr(self._gateway.esp32, "listen_lock", None)
+        if lock is None:
+            await self._gateway.esp32.send_listen_state("stop")
+            return
+        async with lock:
+            await self._gateway.esp32.send_listen_state("stop")
+
+    def _enqueue_opus(self, frame: bytes) -> None:
+        self._frames += 1
+        try:
+            self._opus_queue.put_nowait(frame)
+        except asyncio.QueueFull:
+            self._drain_one(self._opus_queue)
+            self._opus_queue.put_nowait(frame)
+
+    async def _decode_loop(self) -> None:
+        while not self._stop_event.is_set():
+            frame = await self._opus_queue.get()
+            try:
+                pcm = self._decoder.decode_frame(frame) if self._decoder else b""
+            except Exception as exc:
+                self._last_error = f"Opus decode failed: {exc}"
+                continue
+            if not pcm:
+                continue
+            self._last_audio_at = asyncio.get_running_loop().time()
+            self._restart_backoff_s = 1.0
+            try:
+                self._pcm_queue.put_nowait(pcm)
+            except asyncio.QueueFull:
+                # The recognition session is not draining (reconnecting); keep the newest audio.
+                self._drain_one(self._pcm_queue)
+                self._pcm_queue.put_nowait(pcm)
+
+    async def _listen_watchdog_loop(self) -> None:
+        while not self._stop_event.is_set():
+            await self._sleep(1.0)
+            loop_now = asyncio.get_running_loop().time()
+            refs = [t for t in (self._last_audio_at, self._last_listen_start_at) if t is not None]
+            if refs and loop_now - max(refs) < LISTEN_RESTART_AFTER_S:
+                continue
+            if self._speaking():
+                continue  # the device is talking; re-arm once it is done
+            try:
+                await self._arm_listen()
+            except Exception as exc:
+                self._capture_state = "waiting_device" if not self._device_connected() else "retrying"
+                self._last_error = f"listen.start failed: {exc}"
+                await self._sleep(self._restart_backoff_s)
+                self._restart_backoff_s = min(self._restart_backoff_s * 2, LISTEN_RESTART_MAX_BACKOFF_S)
+
+    # --- recognition (engine-agnostic) ---------------------------------------
+
+    async def _asr_loop(self) -> None:
+        backoff = 1.0
+        while not self._stop_event.is_set():
+            engine = get_registry().get(self._config.engine)
+            try:
+                if engine is None:
+                    raise RuntimeError(f"STT engine {self._config.engine!r} is not available")
+                self._asr_state = "connecting"
+                session = await open_utterance_stream(engine, **self._config.stream_options())
+                self._asr_state = "streaming"
+                backoff = 1.0
+                pump = asyncio.create_task(self._pump_audio(session))
+                try:
+                    async for utterance in session.utterances():
+                        await self.handle_utterance(utterance.text)
+                finally:
+                    pump.cancel()
+                    try:
+                        await pump
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    await session.close()
+                self._asr_state = "reconnecting"
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._asr_state = "error"
+                self._last_error = f"{self._config.engine}: {exc}"
+                logger.warning("voice mode recognition failed (%s): %s", self._config.engine, exc)
+            await self._sleep(backoff)
+            backoff = min(backoff * 2, ASR_RECONNECT_MAX_BACKOFF_S)
+
+    async def _pump_audio(self, session: Any) -> None:
+        """Move decoded PCM into the session; keep it alive during silence."""
+        loop = asyncio.get_running_loop()
+        last_keepalive = loop.time()
+        try:
+            while True:
+                try:
+                    pcm = await asyncio.wait_for(self._pcm_queue.get(), timeout=1.0)
+                    await session.send_audio(pcm)
+                except asyncio.TimeoutError:
+                    pass
+                if loop.time() - last_keepalive >= ASR_KEEPALIVE_INTERVAL_S:
+                    await session.keepalive()
+                    last_keepalive = loop.time()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # A dead connection: end the session so the loop reconnects.
+            self._last_error = f"{self._config.engine} send failed: {exc}"
+            await session.close()
+
+    # --- utterances -> commands ---------------------------------------------
+
+    async def handle_utterance(self, text: str) -> Decision:
+        self._utterances += 1
+        self._last_utterance = text
+        if self._speaking():
+            self._dropped_while_speaking += 1
+            logger.debug("voice mode dropped utterance while speaking: %s", text)
+            return Decision("ignore")
+        decision = self._wake.on_utterance(text, asyncio.get_running_loop().time())
+        if decision.kind == "wake":
+            self._wakes += 1
+            logger.info("voice mode: called (%s)", text)
+            self._spawn(self._set_face("surprised"))
+        elif decision.kind == "command":
+            self._commands += 1
+            self._last_command = decision.text
+            logger.info("voice mode command: %s", decision.text)
+            self._spawn(self._set_face("thinking"))
+            self._spawn(self._dispatch(decision.text, text))
+        return decision
+
+    async def _dispatch(self, command: str, utterance: str) -> None:
+        if not self._config.hook_url:
+            logger.warning("voice mode command not delivered (STACKCHAN_VOICE_HOOK_URL unset): %s", command)
+            return
+        body = {
+            "type": "voice_command",
+            "text": command,
+            "utterance": utterance,
+            "engine": self._config.engine,
+            "device_id": getattr(getattr(self._gateway.esp32, "connection", None), "device_id", None),
+            "at": time.time(),
+        }
+        headers = {"Authorization": f"Bearer {self._config.hook_token}"} if self._config.hook_token else {}
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.post(self._config.hook_url, json=body, headers=headers) as resp:
+                    if resp.status >= 300:
+                        self._last_error = f"voice hook HTTP {resp.status}"
+                        logger.warning("voice hook returned HTTP %s", resp.status)
+        except Exception as exc:
+            self._last_error = f"voice hook failed: {exc}"
+            logger.warning("voice hook failed: %s", exc)
+
+    async def _set_face(self, face: str) -> None:
+        if not self._device_connected():
+            return
+        try:
+            await self._gateway.esp32.call_tool(_SET_AVATAR_TOOL, {"face": face})
+        except Exception as exc:  # feedback only
+            logger.debug("voice mode face %s failed: %s", face, exc)
+
+    # --- helpers ------------------------------------------------------------
+
+    def _spawn(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    def _speaking(self) -> bool:
+        esp32 = self._gateway.esp32
+        for obj in (getattr(esp32, "connection", None), esp32):
+            lock = getattr(obj, "tts_lock", None)
+            if isinstance(lock, asyncio.Lock) and lock.locked():
+                return True
+        return False
+
+    @staticmethod
+    def _drain(queue: asyncio.Queue[Any]) -> None:
+        while True:
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+
+    @staticmethod
+    def _drain_one(queue: asyncio.Queue[Any]) -> None:
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+
+    async def _sleep(self, delay: float) -> None:
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+
+    @staticmethod
+    def _now_or_none() -> float | None:
+        try:
+            return asyncio.get_running_loop().time()
+        except RuntimeError:
+            return None
+
+
+_mode: VoiceMode | None = None
+_lock: asyncio.Lock | None = None
+
+
+def _get_lock() -> asyncio.Lock:
+    global _lock
+    if _lock is None:
+        _lock = asyncio.Lock()
+    return _lock
+
+
+async def start_voice_mode(gateway: Any, config: VoiceModeConfig | None = None) -> dict[str, Any]:
+    global _mode
+    async with _get_lock():
+        if _mode is not None and _mode.active:
+            return _mode.status()
+        _mode = VoiceMode(gateway, config or VoiceModeConfig.from_env())
+        return await _mode.start()
+
+
+async def stop_voice_mode() -> dict[str, Any]:
+    async with _get_lock():
+        if _mode is None:
+            return {"active": False}
+        return await _mode.stop()
+
+
+def get_voice_mode_status() -> dict[str, Any]:
+    if _mode is None:
+        return {"active": False}
+    return _mode.status()

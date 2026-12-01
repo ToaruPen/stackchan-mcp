@@ -743,6 +743,34 @@ Face キャッシュにダウンロードされ、以降は再利用されます
 Vosk・whisper.cpp・他のクラウドサービス等を `listen` API を変えずに
 後から追加できます。
 
+### オプション: 常時聞き取りの音声モード（呼びかけで反応）
+
+音声モードを有効にすると、ゲートウェイがロボットのマイクを開いたままにし、音声を STT エンジンに流し続けて、ロボットの名前を待ちます。反応するのは次の2通りです。
+
+- 名前と用件を続けて話す（「スタックチャン、今日の天気は？」）。
+- 名前を呼び、8秒以内に用件を話す。
+
+用件は JSON でフック URL に POST されます。受け取った側は `say` で返事ができます（例: Claude Code に尋ねるローカルのエージェント）。名前が聞こえると顔が「surprised」になり、用件を処理している間は「thinking」になります。ロボットがしゃべっている最中に終わった発話は無視するので、自分の声には反応しません。
+
+音声モードは特定のエンジンに依存しません。ゲートウェイの STT エンジンを、共通のストリーミング入口（`stackchan_mcp.stt.open_utterance_stream`）を通して使います。
+
+- ストリーミングに対応したエンジンは、話し終わりを自分で判定します。`soniox` は、話し終わりを判定する Soniox のクラウド API を使うエンジンで、`SONIOX_API_KEY` が必要です。Soniox は接続を開いている時間すべてに課金されます。
+- まとめて文字にするエンジン（`faster-whisper`、`openai-whisper`）は、無音で区切ってから文字にします。
+
+同じ Soniox エンジンは `listen(engine="soniox")` でも使えます。
+
+| 変数 | 既定値 | 内容 |
+|---|---|---|
+| `STACKCHAN_VOICE_MODE` | 未設定 | `on` にすると、ゲートウェイの起動と同時に開始します。機体がつなぎ直しても続けます |
+| `STACKCHAN_VOICE_STT_ENGINE` | `SONIOX_API_KEY` があれば `soniox`、なければ `faster-whisper` | 登録されている任意の STT エンジン |
+| `STACKCHAN_VOICE_STT_MODEL` | エンジンの既定 | エンジンごとのモデル |
+| `STACKCHAN_VOICE_WAKE_WORDS` | `スタックチャン,スタックちゃん,すたっくちゃん,stackchan,stack chan` | 呼び名（カンマ区切り） |
+| `STACKCHAN_VOICE_HOOK_URL` | 未設定 | `{"type": "voice_command", "text", "utterance", "engine", "device_id", "at"}` を受け取る URL |
+| `STACKCHAN_VOICE_HOOK_TOKEN` | `STACKCHAN_TOKEN` | フックに送る Bearer トークン |
+| `SONIOX_API_KEY` | 未設定 | Soniox の API キー。モデルは `STACKCHAN_SONIOX_MODEL` で選びます（既定は `stt-rt-v6`） |
+
+ツール: `voice_mode_start`（任意で `engine`、`wake_words`、`restart`）、`voice_mode_stop`、`voice_mode_status`。音声モードがマイクを使っている間は、`listen()` と beat mode は断られます。
+
 ### 6. オプション: イベント通知の有効化
 
 Stack-chan の物理イベント（現在対応: touch tap / stroke、構造上は

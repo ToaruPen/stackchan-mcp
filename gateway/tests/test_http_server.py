@@ -543,6 +543,9 @@ async def test_bypass_tools_do_not_enter_dispatcher() -> None:
             "stackchan_face_follow",
             "list_devices",
             "set_default_device",
+            "voice_mode_start",
+            "voice_mode_stop",
+            "voice_mode_status",
         }
     )
     queue = CommandQueue(capacity=2)

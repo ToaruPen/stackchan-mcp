@@ -30,6 +30,23 @@ documented-only.
 
 ## [Unreleased]
 
+### Gateway (voice)
+
+- Add always-on voice mode (`voice_mode_start` / `voice_mode_stop` /
+  `voice_mode_status`, or `STACKCHAN_VOICE_MODE=on` at startup). The gateway
+  keeps the device microphone open and streams it to an STT engine. When the
+  robot's name is heard (`STACKCHAN_VOICE_WAKE_WORDS`, default スタックチャン),
+  the request said with it, or right after it, is POSTed to
+  `STACKCHAN_VOICE_HOOK_URL`. Speech that ends while the robot is talking is
+  ignored.
+- Make streaming recognition engine-agnostic: `STTEngine` gains an optional
+  native streaming session (`open_stream`). `stt.open_utterance_stream` gives
+  every engine the same live interface, and batch engines are cut on silence
+  by an energy-based segmenter.
+- Add the Soniox real-time engine (`soniox`, `SONIOX_API_KEY`). It supports
+  native streaming with server-side endpoint detection, and also serves
+  `listen(engine="soniox")`.
+
 ### Studio
 
 - Add StackChan Studio (`studio/`), a Tauri v2 desktop app for Windows and macOS.

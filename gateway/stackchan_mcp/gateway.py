@@ -52,6 +52,11 @@ def _tool_text_json(result: object) -> object:
 BEAT_MODE_LISTEN_STOP_TIMEOUT_S = 3.0
 
 
+def voice_mode_requested() -> bool:
+    """``STACKCHAN_VOICE_MODE`` turns on always-on voice mode at startup."""
+    return os.getenv("STACKCHAN_VOICE_MODE", "").strip().lower() in {"1", "on", "true", "yes", "auto"}
+
+
 class Gateway:
     """Main gateway orchestrator.
 
@@ -226,6 +231,15 @@ class Gateway:
             self._mdns_advertiser = None
 
         self._running = True
+
+        if voice_mode_requested():
+            try:
+                from .voice import start_voice_mode
+
+                status = await start_voice_mode(self)
+                logger.info("voice mode auto-started: engine=%s", status.get("engine"))
+            except Exception as exc:
+                logger.warning("voice mode auto-start failed: %s", exc)
         logger.info(
             "Gateway started: WS on %s:%d, capture on %s:%d, vision_url=%s",
             host, ws_port, host, capture_port, self.vision_url,
@@ -233,6 +247,13 @@ class Gateway:
 
     async def stop(self) -> None:
         """Stop the gateway."""
+        try:
+            from .voice import stop_voice_mode
+
+            await stop_voice_mode()
+        except Exception as exc:  # pragma: no cover - defensive shutdown guard
+            logger.warning("voice mode shutdown failed: %s", exc)
+
         try:
             await self.face_follow.stop()
         except Exception as exc:  # pragma: no cover - defensive shutdown guard

@@ -97,6 +97,15 @@ BEAT_MODE_OWNER = "beat_mode"
 BEAT_MODE_OWNER_PREFIX = f"{BEAT_MODE_OWNER}:"
 
 
+#: Recording-slot owner prefix used by voice mode (stackchan_mcp.voice.mode).
+#: Kept as a string here so this module does not import the voice package.
+VOICE_MODE_OWNER_PREFIX = "voice_mode"
+
+
+def _is_voice_mode_owner(owner: str | None) -> bool:
+    return bool(owner) and str(owner).startswith(VOICE_MODE_OWNER_PREFIX)
+
+
 def _is_beat_mode_owner(owner: str | None) -> bool:
     return owner == BEAT_MODE_OWNER or (
         owner is not None and owner.startswith(BEAT_MODE_OWNER_PREFIX)
@@ -489,6 +498,11 @@ async def listen_and_transcribe(
             "beat mode is already using the device microphone; stop "
             "beat mode before calling listen()"
         )
+    if is_recording() and _is_voice_mode_owner(recording_owner()):
+        raise RuntimeError(
+            "voice mode is already using the device microphone; call "
+            "voice_mode_stop before calling listen()"
+        )
 
     duration_ms = int(duration_raw)
     language = resolve_listen_language(arguments)
@@ -526,6 +540,11 @@ async def listen_and_transcribe(
                 raise RuntimeError(
                     "beat mode is already using the device microphone; stop "
                     "beat mode before calling listen()"
+                )
+            if _is_voice_mode_owner(owner):
+                raise RuntimeError(
+                    "voice mode is already using the device microphone; call "
+                    "voice_mode_stop before calling listen()"
                 )
             raise RuntimeError(
                 "audio_stream recording slot is already held "

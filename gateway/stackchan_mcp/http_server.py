@@ -45,6 +45,9 @@ BYPASS_TOOLS = frozenset(
         "stackchan_face_follow",
         "list_devices",
         "set_default_device",
+        "voice_mode_start",
+        "voice_mode_stop",
+        "voice_mode_status",
     }
 )
 MCP_HTTP_ALLOWED_HOSTS_ENV = "MCP_HTTP_ALLOWED_HOSTS"

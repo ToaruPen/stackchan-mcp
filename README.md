@@ -834,6 +834,29 @@ success. The STT framework is engine-agnostic — additional engines
 (Vosk, whisper.cpp, cloud providers) can be added without changing
 the `listen` API.
 
+### Optional: always-on voice mode (wake phrase)
+
+Voice mode keeps the robot's microphone open and streams it to an STT engine. It waits for the robot's name. When someone says "スタックチャン、今日の天気は？", or the name and then a request within 8 seconds, the request is POSTed as JSON to a hook URL. Whatever answers it can reply with `say`, for example a local agent that asks Claude Code. The face shows "surprised" when the name is heard and "thinking" while the request is handled. Speech that finishes while the robot is talking is ignored, so it does not answer itself.
+
+Voice mode is engine-agnostic. It uses the gateway's STT engine registry through one streaming interface (`stackchan_mcp.stt.open_utterance_stream`):
+
+- Engines with native streaming end utterances themselves. `soniox` is the cloud Soniox real-time API with endpoint detection. It needs `SONIOX_API_KEY`, and Soniox bills for the whole time the stream is open.
+- Batch engines (`faster-whisper`, `openai-whisper`) are cut into utterances on silence.
+
+The same Soniox engine also works for `listen(engine="soniox")`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `STACKCHAN_VOICE_MODE` | unset | `on` starts voice mode with the gateway and keeps it running across device reconnects |
+| `STACKCHAN_VOICE_STT_ENGINE` | `soniox` if `SONIOX_API_KEY` is set, else `faster-whisper` | Any registered STT engine |
+| `STACKCHAN_VOICE_STT_MODEL` | engine default | Engine-specific model |
+| `STACKCHAN_VOICE_WAKE_WORDS` | `スタックチャン,スタックちゃん,すたっくちゃん,stackchan,stack chan` | Comma-separated names |
+| `STACKCHAN_VOICE_HOOK_URL` | unset | Receives `{"type": "voice_command", "text", "utterance", "engine", "device_id", "at"}` |
+| `STACKCHAN_VOICE_HOOK_TOKEN` | `STACKCHAN_TOKEN` | Bearer token for the hook |
+| `SONIOX_API_KEY` | unset | Soniox API key; `STACKCHAN_SONIOX_MODEL` picks the model (default `stt-rt-v6`) |
+
+Tools: `voice_mode_start` (optional `engine`, `wake_words`, `restart`), `voice_mode_stop`, `voice_mode_status`. While voice mode holds the microphone, `listen()` and beat mode are refused.
+
 ### 6. Optional: enable event notifications
 
 Stack-chan physical events (today: touch tap / stroke; the structure

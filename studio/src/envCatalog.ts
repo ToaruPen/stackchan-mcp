@@ -120,6 +120,36 @@ export const ENV_GROUPS: EnvGroup[] = [
     ],
   },
   {
+    id: "voice",
+    title: "音声モード（呼びかけで反応）",
+    lead: "ロボットのマイクを聞き続け、名前を呼ばれたら続く言葉をフック URL に送ります。",
+    vars: [
+      {
+        key: "STACKCHAN_VOICE_MODE",
+        label: "ゲートウェイと一緒に開始",
+        kind: "select",
+        options: [
+          { value: "", label: "しない" },
+          { value: "on", label: "する" },
+        ],
+      },
+      {
+        key: "STACKCHAN_VOICE_STT_ENGINE",
+        label: "音声認識エンジン",
+        kind: "select",
+        options: [
+          { value: "", label: "自動（Soniox キーがあれば soniox）" },
+          { value: "soniox", label: "soniox（クラウド・ストリーミング）" },
+          { value: "faster-whisper", label: "faster-whisper（ローカル）" },
+          { value: "openai-whisper", label: "openai-whisper（クラウド）" },
+        ],
+      },
+      { key: "STACKCHAN_VOICE_WAKE_WORDS", label: "呼び名（カンマ区切り）", placeholder: "スタックチャン,stack chan" },
+      { key: "STACKCHAN_VOICE_HOOK_URL", label: "用件の送り先 URL", placeholder: "http://127.0.0.1:7872/voice" },
+      { key: "STACKCHAN_VOICE_HOOK_TOKEN", label: "送り先のトークン", kind: "secret", hint: "未設定なら STACKCHAN_TOKEN を使います。" },
+    ],
+  },
+  {
     id: "hooks",
     title: "通知とフック",
     vars: [

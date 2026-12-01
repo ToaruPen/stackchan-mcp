@@ -15,8 +15,9 @@ from __future__ import annotations
 import logging
 from typing import Callable
 
-from .base import EngineRegistry, STTEngine, get_registry
+from .base import EngineRegistry, STTEngine, StreamingSession, Utterance, get_registry
 from .orchestrator import DEFAULT_ENGINE, listen_and_transcribe
+from .streaming import open_utterance_stream
 
 _logger = logging.getLogger(__name__)
 
@@ -49,14 +50,24 @@ def _register_openai_whisper() -> None:
     get_registry().register(OpenAIWhisperEngine())
 
 
+def _register_soniox() -> None:
+    from .soniox import SonioxEngine
+
+    get_registry().register(SonioxEngine())
+
+
 _try_register(_register_faster_whisper, "faster-whisper")
 _try_register(_register_openai_whisper, "openai-whisper")
+_try_register(_register_soniox, "soniox")
 
 
 __all__ = [
     "DEFAULT_ENGINE",
     "EngineRegistry",
     "STTEngine",
+    "StreamingSession",
+    "Utterance",
     "get_registry",
     "listen_and_transcribe",
+    "open_utterance_stream",
 ]
