@@ -39,7 +39,9 @@ case "${EVENT_NAME:-}" in
     ;;
 esac
 
-changed=$(git diff --name-only "$range")
+# --no-renames lists a moved file as a deletion plus an addition, so moving
+# a file out of firmware/ or gateway/ still runs the side that lost it.
+changed=$(git diff --name-only --no-renames "$range")
 echo "Changed files in $range:" >&2
 printf '%s\n' "$changed" >&2
 
