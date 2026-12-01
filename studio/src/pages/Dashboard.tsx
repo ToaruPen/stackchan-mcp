@@ -56,19 +56,13 @@ function DeviceSummary() {
   );
 }
 
-function ClientSnippet() {
-  const { config, toast } = useStudio();
-  if (!config) return null;
-  const host = config.env.MCP_HTTP_HOST?.trim() || "127.0.0.1";
-  const port = config.env.MCP_HTTP_PORT?.trim() || "8767";
-  // Same rule as the backend's http_base_url: wildcard binds are reached via loopback.
-  const reachable = ["0.0.0.0", "::", "[::]", "localhost"].includes(host)
-    ? "127.0.0.1"
-    : host.includes(":") && !host.startsWith("[")
-      ? `[${host}]`
-      : host;
-  const url = `http://${reachable}:${port}/mcp`;
-  const token = config.env.STACKCHAN_TOKEN?.trim() || config.env.BEARER_TOKEN?.trim();
+type Connection = { mcp_url: string; token: string | null; ws_host: string };
+
+function ClientSnippet({ conn }: { conn: Connection | null }) {
+  const { toast } = useStudio();
+  if (!conn) return null;
+  const url = conn.mcp_url;
+  const token = conn.token;
   const cmd = `claude mcp add --transport http stackchan ${url}${token ? ` --header "Authorization: Bearer ${token}"` : ""}`;
   return (
     <div className="snippet">
@@ -103,15 +97,14 @@ export function Dashboard({ go }: { go: (page: string) => void }) {
   }, []);
 
   const external = !gateway.running && !!http;
-  const [dotenvKeys, setDotenvKeys] = useState<string[]>([]);
+  // Resolved by the backend exactly as the gateway resolves it
+  // (Studio settings > inherited environment > gateway/.env).
+  const [conn, setConn] = useState<Connection | null>(null);
   useEffect(() => {
-    api.gatewayDotenvInfo().then((info) => setDotenvKeys(info.keys)).catch(() => setDotenvKeys([]));
+    api.gatewayConnection().then(setConn).catch(() => setConn(null));
   }, [config]);
-  // The gateway also reads gateway/.env for anything Studio does not set.
-  const hasValue = (key: string) => !!config?.env[key]?.trim() || dotenvKeys.includes(key);
-  const tokenMissing = config && !hasValue("STACKCHAN_TOKEN") && !hasValue("BEARER_TOKEN");
-  const wsHost = config?.env.HOST?.trim() || "0.0.0.0";
-  const bindAll = !["127.0.0.1", "::1", "localhost"].includes(wsHost);
+  const tokenMissing = conn !== null && !conn.token;
+  const bindAll = !!conn && !["127.0.0.1", "::1", "localhost"].includes(conn.ws_host);
 
   return (
     <div className="page">
@@ -235,7 +228,7 @@ export function Dashboard({ go }: { go: (page: string) => void }) {
       </div>
 
       <Card title="MCP クライアントの接続">
-        <ClientSnippet />
+        <ClientSnippet conn={conn} />
       </Card>
 
       <Card title="ゲートウェイのログ">

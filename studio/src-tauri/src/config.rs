@@ -140,13 +140,21 @@ impl StudioConfig {
             .collect()
     }
 
-    /// Value the gateway will actually see: Studio's setting, else its `.env`.
-    fn env_value(&self, key: &str) -> Option<String> {
+    /// Value the gateway will actually see, in the same order the child
+    /// process resolves it: Studio's setting, then the environment Studio
+    /// itself inherited (the child inherits it too), then the gateway's `.env`
+    /// (python-dotenv never overrides variables that are already set).
+    pub fn env_value(&self, key: &str) -> Option<String> {
+        let non_empty = |v: String| {
+            let v = v.trim().to_string();
+            (!v.is_empty()).then_some(v)
+        };
         self.env
             .get(key)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .or_else(|| self.gateway_dotenv().get(key).map(|v| v.trim().to_string()))
+            .cloned()
+            .and_then(non_empty)
+            .or_else(|| std::env::var(key).ok().and_then(non_empty))
+            .or_else(|| self.gateway_dotenv().get(key).cloned().and_then(non_empty))
     }
 
     /// Base URL of the gateway's Streamable HTTP server, as reachable from this machine.
@@ -373,6 +381,25 @@ mod tests {
         assert_eq!(cfg.http_base_url(), "http://127.0.0.1:9100");
         cfg.env.insert("STACKCHAN_TOKEN".into(), "studio".into());
         assert_eq!(cfg.http_token().as_deref(), Some("studio"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn inherited_environment_sits_between_studio_and_dotenv() {
+        // A key no other test (or the gateway) uses, so parallel tests are unaffected.
+        const KEY: &str = "STACKCHAN_STUDIO_TEST_INHERITED";
+        let dir = std::env::temp_dir().join(format!("studio-test-inherit-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("gateway")).unwrap();
+        std::fs::write(dir.join("gateway").join(".env"), format!("{KEY}=fromdotenv\n")).unwrap();
+        let mut cfg = StudioConfig::default();
+        cfg.launch.mode = LaunchMode::Checkout;
+        cfg.launch.checkout_path = dir.display().to_string();
+        assert_eq!(cfg.env_value(KEY).as_deref(), Some("fromdotenv"));
+        std::env::set_var(KEY, "inherited");
+        assert_eq!(cfg.env_value(KEY).as_deref(), Some("inherited"));
+        cfg.env.insert(KEY.into(), "studio".into());
+        assert_eq!(cfg.env_value(KEY).as_deref(), Some("studio"));
+        std::env::remove_var(KEY);
         std::fs::remove_dir_all(&dir).ok();
     }
 

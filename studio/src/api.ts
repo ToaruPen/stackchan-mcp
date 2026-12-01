@@ -111,6 +111,8 @@ export const api = {
   configPaths: () => invoke<{ studio_config: string; user_defaults: string | null }>("config_paths"),
   /** Names of variables the gateway also loads from its own .env (checkout mode). */
   gatewayDotenvInfo: () => invoke<{ path: string | null; keys: string[] }>("gateway_dotenv_info"),
+  /** Effective MCP URL, token and WebSocket bind host, as the gateway will resolve them. */
+  gatewayConnection: () => invoke<{ mcp_url: string; token: string | null; ws_host: string }>("gateway_connection"),
   readDotenv: (path: string) => invoke<Record<string, string>>("read_dotenv", { path }),
   detectTools: () => invoke<{ uv: string | null; stackchan_mcp: string | null }>("detect_tools"),
 

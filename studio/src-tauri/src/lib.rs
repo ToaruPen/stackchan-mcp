@@ -54,6 +54,18 @@ fn config_paths(state: State<'_, AppState>) -> Value {
     })
 }
 
+/// How MCP clients reach the gateway, resolved the way the gateway resolves
+/// its own settings (Studio > inherited environment > gateway/.env).
+#[tauri::command]
+fn gateway_connection(state: State<'_, AppState>) -> Value {
+    let cfg = state.config();
+    json!({
+        "mcp_url": format!("{}/mcp", cfg.http_base_url()),
+        "token": cfg.http_token(),
+        "ws_host": cfg.env_value("HOST").unwrap_or_else(|| "0.0.0.0".into()),
+    })
+}
+
 /// Which variables the gateway also gets from its own `.env` (names only).
 #[tauri::command]
 fn gateway_dotenv_info(state: State<'_, AppState>) -> Value {
@@ -369,6 +381,7 @@ pub fn run() {
             save_config,
             config_paths,
             gateway_dotenv_info,
+            gateway_connection,
             read_dotenv,
             detect_tools,
             gateway_status,
