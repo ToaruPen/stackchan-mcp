@@ -354,6 +354,14 @@ pub fn run() {
                 flashing: AtomicBool::new(false),
             });
             build_tray(app)?;
+            // The window starts hidden; show it unless launched with --hidden
+            // (login item: stay in the tray and just run the gateway).
+            if !std::env::args().any(|a| a == "--hidden") {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
             if auto_start {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {

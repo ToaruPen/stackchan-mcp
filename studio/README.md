@@ -28,6 +28,14 @@ On Windows the gateway process tree runs in a Job Object, so it stops even if St
 
 With the default `HOST=0.0.0.0`, the gateway refuses to start unless `STACKCHAN_TOKEN` is set. Gateway settings has a button that generates a random token. Store the same token on the robot under Device settings → Connection.
 
+### Start at login
+
+Pass `--hidden` to start in the tray without opening the window. With **Start the gateway when Studio launches** turned on, this keeps the gateway running in the background. On Windows you can register it as a login item:
+
+```powershell
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "StackChan Studio" /t REG_SZ /d "\"%LOCALAPPDATA%\StackChan Studio\stackchan-studio.exe\" --hidden" /f
+```
+
 ### Dev chat (T3 Code)
 
 The chat uses the `t3` CLI installed by the T3 Code desktop app (`~/.t3/bin`). Messages go through stdin, so quotes and newlines are passed unchanged. The agent runs inside T3 Code. Studio only starts threads, sends messages, and shows the latest replies.
