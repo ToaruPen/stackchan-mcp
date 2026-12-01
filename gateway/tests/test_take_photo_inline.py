@@ -84,7 +84,11 @@ def test_symlink_escaping_capture_dir_is_refused(capture_dir, tmp_path):
     target = tmp_path / "outside.jpg"
     target.write_bytes(_FAKE_JPEG)
     link = capture_dir / "sneaky.jpg"
-    link.symlink_to(target)
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        # Windows needs Developer Mode or admin rights to create symlinks.
+        pytest.skip(f"cannot create symlinks here: {exc}")
 
     out = _photo_contents(_receipt(link))
 

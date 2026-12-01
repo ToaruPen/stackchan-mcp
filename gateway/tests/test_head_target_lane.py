@@ -990,7 +990,10 @@ async def test_stop_timeout_normalizes_state_for_idempotent_stop_and_restart() -
         monotonic_now=device.clock,
         sleep=device.sleep,
         lease_id_factory=lambda: "lease-a",
-        device_call_timeout_seconds=0.01,
+        # Keep this above the event loop clock resolution (~15.6 ms on
+        # Windows). asyncio treats a timer that close as already due, so a
+        # 10 ms timeout would also cut off the final, healthy stop below.
+        device_call_timeout_seconds=0.05,
     )
     await lane.start(
         rate_hz=10,

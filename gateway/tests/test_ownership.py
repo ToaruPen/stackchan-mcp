@@ -348,7 +348,8 @@ def test_get_process_start_time_linux_reads_proc_stat(
     )
     monkeypatch.setattr(ownership_module.sys, "platform", "linux")
     monkeypatch.setattr(ownership_module, "_PROC_ROOT", proc_root)
-    monkeypatch.setattr(ownership_module.os, "sysconf", lambda name: 100)
+    # os.sysconf does not exist on Windows; raising=False lets the fake stand in.
+    monkeypatch.setattr(ownership_module.os, "sysconf", lambda name: 100, raising=False)
 
     assert get_process_start_time(123) == 1700000002.5
 
@@ -367,7 +368,7 @@ def test_get_process_start_time_linux_handles_comm_with_parens(
     (proc_root / "stat").write_text("btime 1700000000\n", encoding="utf-8")
     monkeypatch.setattr(ownership_module.sys, "platform", "linux")
     monkeypatch.setattr(ownership_module, "_PROC_ROOT", proc_root)
-    monkeypatch.setattr(ownership_module.os, "sysconf", lambda name: 100)
+    monkeypatch.setattr(ownership_module.os, "sysconf", lambda name: 100, raising=False)
 
     assert get_process_start_time(123) == 1700000003.0
 

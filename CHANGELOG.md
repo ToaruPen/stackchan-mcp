@@ -65,6 +65,9 @@ documented-only.
   no known vulnerabilities. Re-locking also moves `onnxruntime` for
   Python 3.10 only from 1.24.3 to 1.23.2 (the STT extra); Python 3.11+ keeps
   1.26.0. Supersedes #396.
+- Tests: make the gateway test suite pass on Windows (UTF-8 source reads,
+  `os.sysconf` patching, symlink-privilege skip, and a stop timeout above the
+  Windows event-loop clock resolution). Test-only; no runtime change.
 
 ### Tools
 
