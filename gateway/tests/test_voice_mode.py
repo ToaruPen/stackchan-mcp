@@ -108,3 +108,15 @@ async def test_module_api_without_mode() -> None:
     voice_mode._mode = None
     assert voice_mode.get_voice_mode_status() == {"active": False}
     assert await voice_mode.stop_voice_mode() == {"active": False}
+
+
+@pytest.mark.asyncio
+async def test_wake_log_keeps_wakes_past_room_chatter(monkeypatch: pytest.MonkeyPatch) -> None:
+    mode, _ = make_mode(monkeypatch)
+    await mode.handle_utterance("スタックチャン、こんにちは")
+    for i in range(30):
+        await mode.handle_utterance(f"関係ない会話 {i}")
+    status = mode.status()
+    assert len(status["recent"]) == 20  # chatter pushed the call out of "recent"
+    assert [e["text"] for e in status["wake_log"]] == ["スタックチャン、こんにちは"]
+    assert status["wake_log"][0]["how"] == "exact"

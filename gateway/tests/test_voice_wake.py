@@ -89,3 +89,45 @@ def test_tracker_custom_wake_words() -> None:
     tracker = WakeTracker(["ロボくん"])
     assert tracker.on_utterance("ロボくん、こんにちは", now=0.0).text == "こんにちは"
     assert tracker.on_utterance("スタックチャン、こんにちは", now=1.0).kind == "ignore"
+
+
+# --- only a name used as a call counts ---------------------------------------
+
+from stackchan_mcp.voice.wake import find_wake  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "スタックチャンって知ってる？",
+        "昨日スタックチャンが動いてさ",
+        "スタックちゃんの顔かわいいよね",
+        "うちのスタッフちゃんが来たときに",  # near miss inside a sentence
+        "それでスタッフちゃんに頼んだ",
+    ],
+)
+def test_mentions_without_a_pause_do_not_wake(text: str) -> None:
+    assert find_wake(text) is None
+    assert split_wake(text) == (False, "")
+
+
+@pytest.mark.parametrize(
+    ("text", "how"),
+    [
+        ("スタックチャン、こんにちは", "exact"),
+        ("はい、スタックチャン。マイクのテストです", "exact"),
+        ("ねえスタックちゃん 電気つけて", "exact"),
+        ("今日もありがとう、スタックチャン", "exact"),  # name at the end
+        ("はいスタッフちゃんマイクのテストです", "fuzzy"),  # opens the utterance
+        ("スタッチャン、電気消して", "fuzzy"),
+    ],
+)
+def test_calls_wake_and_report_how(text: str, how: str) -> None:
+    match = find_wake(text)
+    assert match is not None and match.how == how
+
+
+def test_tracker_decision_carries_match_details() -> None:
+    decision = WakeTracker().on_utterance("スタッチャン、電気消して", now=0.0)
+    assert (decision.kind, decision.text, decision.how) == ("command", "電気消して", "fuzzy")
+    assert decision.matched == "スタッチャン"

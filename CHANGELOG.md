@@ -53,6 +53,12 @@ documented-only.
   `STACKCHAN_VOICE_ALWAYS_STREAM=1` restores always-on. Soniox streams now
   end with an empty text frame, which Soniox requires; an empty binary
   frame left them open until a 408 idle timeout.
+- Voice mode wakes only on a name used as a call: opening the utterance
+  (after an optional filler) without a following particle, or followed by
+  a pause. Mentions such as スタックチャンって知ってる？ or a near miss inside
+  a sentence no longer wake it. `voice_mode_status` adds `wake_log`, the
+  last 50 wakes with the name as heard and whether it matched exactly or
+  one sound off.
 - Voice mode accepts a wake name misheard by one sound (for example
   スタッフちゃん for スタックチャン; hiragana and katakana count as the same),
   and `voice_mode_status` lists the last 20 utterances with what was decided.

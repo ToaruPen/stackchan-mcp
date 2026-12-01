@@ -50,6 +50,7 @@ LISTEN_RESTART_MAX_BACKOFF_S = 8.0
 ASR_KEEPALIVE_INTERVAL_S = 5.0
 ASR_RECONNECT_MAX_BACKOFF_S = 30.0
 RECENT_UTTERANCES = 20
+WAKE_LOG_SIZE = 50
 _SET_AVATAR_TOOL = "self.display.set_avatar"
 
 _owner_counter = count(1)
@@ -147,6 +148,9 @@ class VoiceMode:
         self._last_command: str | None = None
         # Recent utterances and what was decided, for tuning wake words.
         self._recent: deque[dict[str, Any]] = deque(maxlen=RECENT_UTTERANCES)
+        # Only the utterances that woke the robot, so room chatter cannot push
+        # them out; used to find what caused an unexpected reply.
+        self._wake_log: deque[dict[str, Any]] = deque(maxlen=WAKE_LOG_SIZE)
         self._last_error: str | None = None
         self._started_wall: float | None = None
 
@@ -221,6 +225,7 @@ class VoiceMode:
             "last_utterance": self._last_utterance,
             "last_command": self._last_command,
             "recent": list(self._recent),
+            "wake_log": list(self._wake_log),
             "last_error": self._last_error,
             "running_since": self._started_wall,
         }
@@ -376,7 +381,17 @@ class VoiceMode:
             self._recent.append({"at": time.time(), "text": text, "decision": "dropped_while_speaking"})
             return Decision("ignore")
         decision = self._wake.on_utterance(text, asyncio.get_running_loop().time())
-        self._recent.append({"at": time.time(), "text": text, "decision": decision.kind, "command": decision.text or None})
+        entry = {
+            "at": time.time(),
+            "text": text,
+            "decision": decision.kind,
+            "command": decision.text or None,
+            "matched": decision.matched,
+            "how": decision.how,
+        }
+        self._recent.append(entry)
+        if decision.kind != "ignore":
+            self._wake_log.append(entry)
         logger.info("voice mode heard (%s): %s", decision.kind, text)
         if decision.kind == "wake":
             self._wakes += 1

@@ -836,7 +836,7 @@ the `listen` API.
 
 ### Optional: always-on voice mode (wake phrase)
 
-Voice mode keeps the robot's microphone open and streams it to an STT engine. It waits for the robot's name. When someone says "スタックチャン、今日の天気は？", or the name and then a request within 8 seconds, the request is POSTed as JSON to a hook URL. Whatever answers it can reply with `say`, for example a local agent that asks Claude Code. The face shows "surprised" when the name is heard and "thinking" while the request is handled. Speech that finishes while the robot is talking is ignored, so it does not answer itself.
+Voice mode keeps the robot's microphone open and streams it to an STT engine. It waits for the robot's name. When someone says "スタックチャン、今日の天気は？", or the name and then a request within 8 seconds, the request is POSTed as JSON to a hook URL. Whatever answers it can reply with `say`, for example a local agent that asks Claude Code. The face shows "surprised" when the name is heard and "thinking" while the request is handled. Speech that finishes while the robot is talking is ignored, so it does not answer itself. Only a name used as a call counts. It must open the utterance (optionally after a filler like はい or ねえ) without a particle after it, or be followed by a pause, so "スタックチャンって知ってる？" is ignored. A name misheard by one sound (スタッフちゃん) is accepted under the same rule. `voice_mode_status` lists recent utterances (`recent`) and every wake (`wake_log`) with the name as heard.
 
 Voice mode is engine-agnostic. It uses the gateway's STT engine registry through one streaming interface (`stackchan_mcp.stt.open_utterance_stream`):
 
