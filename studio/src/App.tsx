@@ -6,14 +6,16 @@ import { DeviceSettings } from "./pages/DeviceSettings";
 import { Firmware } from "./pages/Firmware";
 import { GatewaySettings } from "./pages/GatewaySettings";
 import { Playground } from "./pages/Playground";
+import { StatusMap } from "./pages/StatusMap";
 import { ToolConsole } from "./pages/ToolConsole";
 import { UserDefaults } from "./pages/UserDefaults";
 import { StudioProvider, useStudio } from "./store";
 
-type PageId = "home" | "chat" | "play" | "device" | "tools" | "firmware" | "gateway" | "defaults";
+type PageId = "home" | "map" | "chat" | "play" | "device" | "tools" | "firmware" | "gateway" | "defaults";
 
 const NAV: { id: PageId; label: string; group: string }[] = [
   { id: "home", label: "ホーム", group: "" },
+  { id: "map", label: "全体マップ", group: "" },
   { id: "chat", label: "開発チャット", group: "" },
   { id: "play", label: "動作テスト", group: "機体" },
   { id: "device", label: "機体設定", group: "機体" },
@@ -46,6 +48,7 @@ function Shell() {
   const go = (p: string) => setPage(p as PageId);
   const pages: Record<PageId, ReactNode> = {
     home: <Dashboard go={go} />,
+    map: <StatusMap go={go} />,
     chat: <DevChat />,
     play: <Playground />,
     device: <DeviceSettings />,

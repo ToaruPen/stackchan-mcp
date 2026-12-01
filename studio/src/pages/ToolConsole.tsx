@@ -5,6 +5,15 @@ import { buildArguments, SchemaForm, useSchemaForm } from "../components/SchemaF
 import { Button, Card, JsonView, Notice, PageHeader } from "../components/ui";
 import { useAction, useStudio } from "../store";
 
+/** A tool another page asked to open, kept until this page mounts. */
+let pendingTool: string | null = null;
+
+/** Open a tool in the ツール page (it may not be mounted yet). */
+export function requestTool(name: string) {
+  pendingTool = name;
+  window.dispatchEvent(new CustomEvent("studio:select-tool", { detail: name }));
+}
+
 /** Long-running tools get a longer HTTP timeout. */
 const SLOW_TOOLS: Record<string, number> = { upgrade_firmware: 660, say: 180, listen: 180, beat_clip_save: 120 };
 
@@ -14,6 +23,22 @@ export function ToolConsole() {
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
+  // The 全体マップ page can ask for a tool to be opened here.
+  useEffect(() => {
+    const onSelect = (e: Event) => {
+      const name = (e as CustomEvent<string>).detail;
+      pendingTool = null;
+      setSelected(name);
+      setResult(null);
+      setErrors({});
+    };
+    window.addEventListener("studio:select-tool", onSelect);
+    if (pendingTool) {
+      setSelected(pendingTool);
+      pendingTool = null;
+    }
+    return () => window.removeEventListener("studio:select-tool", onSelect);
+  }, []);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [result, setResult] = useState<ToolResult | null>(null);
   const [lastArgs, setLastArgs] = useState<Record<string, unknown> | null>(null);

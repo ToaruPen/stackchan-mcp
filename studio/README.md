@@ -9,6 +9,7 @@ Studio is a separate process. It starts the gateway as a child process in daemon
 | Page | Purpose |
 |---|---|
 | Home | Start, stop, and restart the gateway. Run `--preflight`, watch the live log, see whether the robot is connected, and copy an MCP client snippet that points at the running daemon. |
+| System map | A tree of the whole system, built at runtime rather than from a fixed feature list. Its sources are the gateway process and settings (env keys, extras), the gateway's MCP tools, every connected robot (`list_devices`, the firmware's own dotted tool names from `get_status`, and `get_device_info`), and T3 Code threads. Gateway tools are grouped under the robot part they drive. A tool is matched to the device tool whose name shares the most words with it, and tools with no match are listed as the gateway's own. Nodes expand and collapse; a tool node opens in Tools. |
 | Dev chat | Start T3 Code threads in this repository and send follow-up messages through the `t3 thread` CLI. You can attach the gateway and robot status, and optionally the recent log, to a message. |
 | Playground | Move the head, change faces, blink, set the LEDs, call `say`, take a photo, and read the touch state. |
 | Device settings | Read and write persistent NVS settings: volume, brightness, screen-off timeout, auto sleep, external-power auto-off, charge protection and thresholds, touch detection, servo auto torque release, and the gateway URL and token stored on the device. |

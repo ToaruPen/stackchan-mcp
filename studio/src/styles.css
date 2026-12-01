@@ -1078,3 +1078,131 @@ input[type="range"] {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---- status map ---- */
+
+.map-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 16px;
+  align-items: start;
+}
+
+.map-canvas {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 14px;
+  overflow: auto;
+  max-height: calc(100vh - 170px);
+}
+
+.map-canvas svg {
+  display: block;
+}
+
+.map-edge {
+  fill: none;
+  stroke: var(--line);
+  stroke-width: 1.5;
+}
+
+.map-edge-ok {
+  stroke: color-mix(in srgb, var(--ok) 45%, var(--line));
+}
+
+.map-edge-warn {
+  stroke: color-mix(in srgb, var(--warn) 50%, var(--line));
+}
+
+.map-node {
+  cursor: pointer;
+  outline: none;
+}
+
+.map-box {
+  fill: var(--panel);
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.map-node:hover .map-box,
+.map-node:focus-visible .map-box {
+  fill: var(--panel-2);
+}
+
+.map-node.is-selected .map-box {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.map-bar {
+  fill: var(--line);
+}
+
+.map-ok .map-bar {
+  fill: var(--ok);
+}
+
+.map-warn .map-bar {
+  fill: var(--warn);
+}
+
+.map-off .map-bar {
+  fill: var(--muted);
+}
+
+.map-label {
+  fill: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.map-value {
+  fill: var(--muted);
+  font-size: 11.5px;
+}
+
+.map-caret {
+  fill: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.map-detail {
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-height: calc(100vh - 170px);
+  overflow: auto;
+}
+
+.map-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  justify-content: space-between;
+}
+
+.map-detail-head h2 {
+  overflow-wrap: anywhere;
+}
+
+.map-detail-value {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1100px) {
+  .map-layout {
+    grid-template-columns: 1fr;
+  }
+}
