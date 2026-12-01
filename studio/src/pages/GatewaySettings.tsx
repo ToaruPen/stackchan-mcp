@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, type StudioConfig } from "../api";
 import { Button, Card, Field, Notice, PageHeader, Toggle } from "../components/ui";
-import { ENV_GROUPS, EXTRAS, KNOWN_KEYS, generateToken, type EnvVar } from "../envCatalog";
+import { ENV_GROUPS, EXTRAS, KNOWN_KEYS, generateToken, isSecretName, type EnvVar } from "../envCatalog";
 import { useAction, useStudio } from "../store";
 
 function EnvInput({ v, value, onChange }: { v: EnvVar; value: string; onChange: (next: string) => void }) {
@@ -257,7 +257,7 @@ export function GatewaySettings() {
           {customKeys.map((k) => (
             <div className="input-group" key={k}>
               <code className="env-key wide">{k}</code>
-              <input className="input mono" value={draft.env[k]} onChange={(e) => setEnv(k, e.target.value)} />
+              <EnvInput v={{ key: k, label: k, kind: isSecretName(k) ? "secret" : "text" }} value={draft.env[k]} onChange={(next) => setEnv(k, next)} />
               <Button variant="ghost" onClick={() => removeEnv(k)}>
                 削除
               </Button>

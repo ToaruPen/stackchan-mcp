@@ -116,6 +116,7 @@ export const ENV_GROUPS: EnvGroup[] = [
       { key: "STACKCHAN_FASTER_WHISPER_COMPUTE_TYPE", label: "faster-whisper の計算精度", placeholder: "int8" },
       { key: "OPENAI_API_KEY", label: "OpenAI API キー", kind: "secret", hint: "stt-openai を使うときだけ。" },
       { key: "STACKCHAN_OPENAI_WHISPER_MODEL", label: "OpenAI Whisper のモデル" },
+      { key: "SONIOX_API_KEY", label: "Soniox API キー", kind: "secret", hint: "Soniox の音声認識を使うときだけ。" },
     ],
   },
   {
@@ -145,4 +146,9 @@ export function generateToken(): string {
   const bytes = new Uint8Array(24);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Values of variables with these words in their name are entered masked. */
+export function isSecretName(name: string): boolean {
+  return /TOKEN|KEY|SECRET|PASSWORD|PASS/i.test(name);
 }
