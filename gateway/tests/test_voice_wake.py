@@ -24,6 +24,27 @@ def test_split_wake_extracts_command_after_name(text: str, command: str) -> None
     assert got == command
 
 
+@pytest.mark.parametrize(
+    ("text", "command"),
+    [
+        # Real faster-whisper large-v3 output for "はい、スタックチャン。マイクのテストです".
+        ("はいスタッフちゃんマイクのテストです", "マイクのテストです"),
+        ("スタッチャン、電気消して", "電気消して"),
+        ("すたっくちゃん おはよう", "おはよう"),
+    ],
+)
+def test_split_wake_accepts_one_sound_misheard(text: str, command: str) -> None:
+    assert split_wake(text) == (True, command)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["スタッフさんに聞いてみて", "スタンプちゃんかわいい", "タックスの話をしよう", "今日はスタジオに行く"],
+)
+def test_split_wake_rejects_similar_but_different_words(text: str) -> None:
+    assert split_wake(text) == (False, "")
+
+
 def test_split_wake_uses_last_occurrence() -> None:
     assert split_wake("スタックチャンって知ってる？スタックチャン、踊って") == (True, "踊って")
 

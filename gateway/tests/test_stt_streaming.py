@@ -86,8 +86,8 @@ async def test_batch_engine_is_wrapped_in_segmenting_session() -> None:
     await asyncio.wait_for(read_one(), timeout=2)
     await session.close()
     assert [u.text for u in got] == ["utterance 1"]
-    # Uniform options reach the engine; "terms" is streaming-only and dropped.
-    assert engine.calls[0][1] == {"language": "ja"}
+    # Uniform options reach the engine unchanged (engines ignore what they don't use).
+    assert engine.calls[0][1] == {"language": "ja", "terms": ["スタックチャン"]}
 
 
 class FakeStreamingEngine(STTEngine):

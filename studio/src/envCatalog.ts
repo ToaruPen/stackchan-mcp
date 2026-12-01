@@ -168,6 +168,7 @@ export const EXTRAS = [
   { id: "tts-elevenlabs", label: "音声合成: ElevenLabs" },
   { id: "tts-fish-audio", label: "音声合成: Fish Audio" },
   { id: "stt-faster-whisper", label: "音声認識: faster-whisper（ローカル）" },
+  { id: "stt-faster-whisper-cuda", label: "音声認識: faster-whisper（ローカル・GPU）" },
   { id: "stt-openai", label: "音声認識: OpenAI" },
   { id: "face-follow", label: "顔追従（onnxruntime）" },
 ];

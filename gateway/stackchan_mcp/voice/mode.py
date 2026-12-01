@@ -28,6 +28,7 @@ import asyncio
 import logging
 import os
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from itertools import count
 from typing import Any
@@ -48,6 +49,7 @@ LISTEN_RESTART_AFTER_S = 2.5
 LISTEN_RESTART_MAX_BACKOFF_S = 8.0
 ASR_KEEPALIVE_INTERVAL_S = 5.0
 ASR_RECONNECT_MAX_BACKOFF_S = 30.0
+RECENT_UTTERANCES = 20
 _SET_AVATAR_TOOL = "self.display.set_avatar"
 
 _owner_counter = count(1)
@@ -136,6 +138,8 @@ class VoiceMode:
         self._dropped_while_speaking = 0
         self._last_utterance: str | None = None
         self._last_command: str | None = None
+        # Recent utterances and what was decided, for tuning wake words.
+        self._recent: deque[dict[str, Any]] = deque(maxlen=RECENT_UTTERANCES)
         self._last_error: str | None = None
         self._started_wall: float | None = None
 
@@ -204,6 +208,7 @@ class VoiceMode:
             else None,
             "last_utterance": self._last_utterance,
             "last_command": self._last_command,
+            "recent": list(self._recent),
             "last_error": self._last_error,
             "running_since": self._started_wall,
         }
@@ -355,8 +360,11 @@ class VoiceMode:
         if self._speaking():
             self._dropped_while_speaking += 1
             logger.debug("voice mode dropped utterance while speaking: %s", text)
+            self._recent.append({"at": time.time(), "text": text, "decision": "dropped_while_speaking"})
             return Decision("ignore")
         decision = self._wake.on_utterance(text, asyncio.get_running_loop().time())
+        self._recent.append({"at": time.time(), "text": text, "decision": decision.kind, "command": decision.text or None})
+        logger.info("voice mode heard (%s): %s", decision.kind, text)
         if decision.kind == "wake":
             self._wakes += 1
             logger.info("voice mode: called (%s)", text)

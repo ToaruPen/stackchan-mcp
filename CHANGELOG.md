@@ -46,6 +46,13 @@ documented-only.
 - Add the Soniox real-time engine (`soniox`, `SONIOX_API_KEY`). It supports
   native streaming with server-side endpoint detection, and also serves
   `listen(engine="soniox")`.
+- Voice mode accepts a wake name misheard by one sound (for example
+  スタッフちゃん for スタックチャン; hiragana and katakana count as the same),
+  and `voice_mode_status` lists the last 20 utterances with what was decided.
+- faster-whisper: add the `stt-faster-whisper-cuda` extra (cuBLAS 12 / cuDNN 9
+  from NVIDIA's wheels; on Windows their DLL directories are added at model
+  load). Segments Whisper rates as silence, very unsure or repetitive are
+  dropped to suppress invented text on noise.
 
 ### Studio
 

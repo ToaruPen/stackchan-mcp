@@ -127,7 +127,7 @@ class SegmentingSession(StreamingSession):
 
     def __init__(self, engine: STTEngine, *, segmenter: EnergySegmenter | None = None, **opts: Any) -> None:
         self._engine = engine
-        self._opts = {k: v for k, v in opts.items() if k != "terms"}
+        self._opts = dict(opts)
         self._segmenter = segmenter or EnergySegmenter()
         self._out: asyncio.Queue[Utterance | None] = asyncio.Queue()
         self._pending: set[asyncio.Task[None]] = set()

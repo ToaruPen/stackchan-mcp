@@ -104,6 +104,16 @@ stt-faster-whisper = [
     "stackchan-mcp[stt]",
     "faster-whisper>=1.0",
 ]
+# GPU (CUDA 12) runtime libraries for faster-whisper / CTranslate2: cuBLAS 12
+# and cuDNN 9 from NVIDIA's wheels, so no system CUDA install is needed.
+# Use with STACKCHAN_FASTER_WHISPER_DEVICE=cuda. On Windows the engine adds
+# the wheels' DLL directories at model load.
+stt-faster-whisper-cuda = [
+    "stackchan-mcp[stt-faster-whisper]",
+    # 12.9.3 dropped Windows wheels; stay on the last line that ships them.
+    "nvidia-cublas-cu12>=12,<12.9.3; sys_platform == 'win32' or sys_platform == 'linux'",
+    "nvidia-cudnn-cu12>=9,<10; sys_platform == 'win32' or sys_platform == 'linux'",
+]
 stt-openai = [
     "stackchan-mcp[stt]",
     "openai>=1.0",
