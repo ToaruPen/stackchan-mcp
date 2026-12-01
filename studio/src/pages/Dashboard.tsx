@@ -61,7 +61,13 @@ function ClientSnippet() {
   if (!config) return null;
   const host = config.env.MCP_HTTP_HOST?.trim() || "127.0.0.1";
   const port = config.env.MCP_HTTP_PORT?.trim() || "8767";
-  const url = `http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${port}/mcp`;
+  // Same rule as the backend's http_base_url: wildcard binds are reached via loopback.
+  const reachable = ["0.0.0.0", "::", "[::]", "localhost"].includes(host)
+    ? "127.0.0.1"
+    : host.includes(":") && !host.startsWith("[")
+      ? `[${host}]`
+      : host;
+  const url = `http://${reachable}:${port}/mcp`;
   const token = config.env.STACKCHAN_TOKEN?.trim() || config.env.BEARER_TOKEN?.trim();
   const cmd = `claude mcp add --transport http stackchan ${url}${token ? ` --header "Authorization: Bearer ${token}"` : ""}`;
   return (
@@ -97,8 +103,15 @@ export function Dashboard({ go }: { go: (page: string) => void }) {
   }, []);
 
   const external = !gateway.running && !!http;
-  const tokenMissing = config && !config.env.STACKCHAN_TOKEN?.trim() && !config.env.BEARER_TOKEN?.trim();
-  const bindAll = (config?.env.HOST?.trim() || "0.0.0.0") !== "127.0.0.1";
+  const [dotenvKeys, setDotenvKeys] = useState<string[]>([]);
+  useEffect(() => {
+    api.gatewayDotenvInfo().then((info) => setDotenvKeys(info.keys)).catch(() => setDotenvKeys([]));
+  }, [config]);
+  // The gateway also reads gateway/.env for anything Studio does not set.
+  const hasValue = (key: string) => !!config?.env[key]?.trim() || dotenvKeys.includes(key);
+  const tokenMissing = config && !hasValue("STACKCHAN_TOKEN") && !hasValue("BEARER_TOKEN");
+  const wsHost = config?.env.HOST?.trim() || "0.0.0.0";
+  const bindAll = !["127.0.0.1", "::1", "localhost"].includes(wsHost);
 
   return (
     <div className="page">

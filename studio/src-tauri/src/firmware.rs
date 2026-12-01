@@ -133,9 +133,10 @@ async fn run_esptool(app: &AppHandle, uv: &Path, args: &[String]) -> Result<(), 
     }
 }
 
-pub async fn flash(app: &AppHandle, req: FlashRequest) -> Result<(), String> {
+pub async fn flash(app: &AppHandle, req: FlashRequest, uv_override: &str) -> Result<(), String> {
     let image = validate(&req)?;
-    let uv = which("uv").ok_or("uv が見つかりません。esptool の実行に uv を使います")?;
+    let uv_name = if uv_override.trim().is_empty() { "uv" } else { uv_override.trim() };
+    let uv = which(uv_name).ok_or("uv が見つかりません。esptool の実行に uv を使います（ゲートウェイ設定で場所を指定できます）")?;
     let base = vec![
         "--chip".to_string(),
         "esp32s3".into(),

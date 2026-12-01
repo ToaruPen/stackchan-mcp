@@ -19,7 +19,9 @@ Studio is a separate process. It starts the gateway as a child process in daemon
 
 ### How settings reach the gateway
 
-Studio stores its own settings in `studio.json` in the app config directory (`%APPDATA%\com.stackchan-mcp.studio\` on Windows, `~/Library/Application Support/com.stackchan-mcp.studio/` on macOS). When it starts the gateway, it passes the environment variables from that file to the child process. python-dotenv never overrides variables that are already set, so values from Studio take precedence over `gateway/.env`.
+Studio stores its own settings in `studio.json` in the app config directory (`%APPDATA%\com.stackchan-mcp.studio\` on Windows, `~/Library/Application Support/com.stackchan-mcp.studio/` on macOS). When it starts the gateway, it passes the environment variables from that file to the child process. python-dotenv never overrides variables that are already set, so values from Studio take precedence over `gateway/.env`. Keys left empty in Studio still come from `gateway/.env` in checkout mode. Studio reads that file too when it picks the token and port for its own connection, and Gateway settings lists the names of those keys.
+
+On Windows the gateway process tree runs in a Job Object, so it stops even if Studio crashes or is force-quit. On macOS it stops when Studio quits normally. After a crash, stop the leftover gateway yourself before you start a new one.
 
 `user-defaults.toml` is written to the gateway's own location (`platformdirs.user_config_path("stackchan-mcp")`). The gateway reads it only at startup, so restart the gateway after changing it.
 

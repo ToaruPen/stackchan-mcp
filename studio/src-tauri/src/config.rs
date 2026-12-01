@@ -110,8 +110,43 @@ impl StudioConfig {
             .collect()
     }
 
+    /// The `.env` file the gateway itself will load (checkout mode only).
+    ///
+    /// The gateway calls python-dotenv's `load_dotenv()` from
+    /// `stackchan_mcp/cli.py`, which walks up from that file and stops at the
+    /// first `.env` it finds. Values Studio passes win over it.
+    pub fn gateway_dotenv_path(&self) -> Option<PathBuf> {
+        if self.launch.mode != LaunchMode::Checkout || self.launch.checkout_path.trim().is_empty() {
+            return None;
+        }
+        let root = PathBuf::from(self.launch.checkout_path.trim());
+        [
+            root.join("gateway").join("stackchan_mcp").join(".env"),
+            root.join("gateway").join(".env"),
+            root.join(".env"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+    }
+
+    /// Variables from the gateway's own `.env` (checkout mode), empty values dropped.
+    pub fn gateway_dotenv(&self) -> BTreeMap<String, String> {
+        self.gateway_dotenv_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|text| parse_dotenv(&text))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, v)| !v.trim().is_empty())
+            .collect()
+    }
+
+    /// Value the gateway will actually see: Studio's setting, else its `.env`.
     fn env_value(&self, key: &str) -> Option<String> {
-        self.env.get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+        self.env
+            .get(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| self.gateway_dotenv().get(key).map(|v| v.trim().to_string()))
     }
 
     /// Base URL of the gateway's Streamable HTTP server, as reachable from this machine.
@@ -127,6 +162,8 @@ impl StudioConfig {
     }
 
     pub fn http_token(&self) -> Option<String> {
+        // Mirrors the gateway: STACKCHAN_TOKEN wins over the legacy BEARER_TOKEN,
+        // wherever each one comes from.
         self.env_value("STACKCHAN_TOKEN").or_else(|| self.env_value("BEARER_TOKEN"))
     }
 }
@@ -162,15 +199,20 @@ pub fn parse_dotenv(text: &str) -> BTreeMap<String, String> {
         if key.is_empty() {
             continue;
         }
-        let mut value = value.trim().to_string();
-        let quoted = value.len() >= 2
-            && ((value.starts_with('"') && value.ends_with('"'))
-                || (value.starts_with('\'') && value.ends_with('\'')));
-        if quoted {
-            value = value[1..value.len() - 1].to_string();
-        } else if let Some(idx) = value.find(" #") {
-            value = value[..idx].trim_end().to_string();
-        }
+        let value = value.trim();
+        let first = value.chars().next();
+        let value = match first {
+            // Quoted: take up to the matching quote and ignore anything after it
+            // (e.g. a trailing comment), like python-dotenv.
+            Some(q @ ('"' | '\'')) => match value[1..].find(q) {
+                Some(end) => value[1..1 + end].to_string(),
+                None => value.to_string(),
+            },
+            _ => match value.find(" #") {
+                Some(idx) => value[..idx].trim_end().to_string(),
+                None => value.to_string(),
+            },
+        };
         out.insert(key.to_string(), value);
     }
     out
@@ -310,6 +352,28 @@ mod tests {
         assert_eq!(parsed["VISION_URL"], "http://x/y");
         assert_eq!(parsed["EMPTY"], "");
         assert_eq!(parsed["TAIL"], "v");
+    }
+
+    #[test]
+    fn dotenv_quoted_value_with_trailing_comment() {
+        let parsed = parse_dotenv("A=\"abc\" # token\nB='x y' #c\n");
+        assert_eq!(parsed["A"], "abc");
+        assert_eq!(parsed["B"], "x y");
+    }
+
+    #[test]
+    fn gateway_dotenv_fills_missing_keys_but_studio_wins() {
+        let dir = std::env::temp_dir().join(format!("studio-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("gateway")).unwrap();
+        std::fs::write(dir.join("gateway").join(".env"), "STACKCHAN_TOKEN=fromenv\nMCP_HTTP_PORT=9100\n").unwrap();
+        let mut cfg = StudioConfig::default();
+        cfg.launch.mode = LaunchMode::Checkout;
+        cfg.launch.checkout_path = dir.display().to_string();
+        assert_eq!(cfg.http_token().as_deref(), Some("fromenv"));
+        assert_eq!(cfg.http_base_url(), "http://127.0.0.1:9100");
+        cfg.env.insert("STACKCHAN_TOKEN".into(), "studio".into());
+        assert_eq!(cfg.http_token().as_deref(), Some("studio"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

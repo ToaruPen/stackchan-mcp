@@ -80,6 +80,54 @@ pub fn background_command(program: &Path) -> Command {
     cmd
 }
 
+/// On Windows, put `child` (and everything it later spawns) into a Job Object
+/// that is killed when Studio exits for any reason, including a crash or a
+/// Task Manager kill. Otherwise `uv run` -> python would keep the gateway's
+/// ports and ownership lock after Studio is gone. On Unix the gateway runs in
+/// its own process group and is stopped on normal exit only.
+#[cfg(windows)]
+pub fn bind_to_app_lifetime(child: &tokio::process::Child) {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    // The job handle is intentionally never closed: the OS closes it when
+    // Studio's process ends, which kills every process in the job.
+    static JOB: OnceLock<usize> = OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return 0;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            return 0;
+        }
+        job as usize
+    });
+    if job == 0 {
+        return;
+    }
+    if let Some(handle) = child.raw_handle() {
+        unsafe {
+            AssignProcessToJobObject(job as HANDLE, handle as HANDLE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn bind_to_app_lifetime(_child: &tokio::process::Child) {}
+
 /// Stop a process and every child it spawned (`uv run` → python).
 pub async fn kill_tree(pid: u32, graceful_timeout: std::time::Duration, is_alive: impl Fn() -> bool) {
     #[cfg(windows)]

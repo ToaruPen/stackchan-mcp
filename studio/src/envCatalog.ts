@@ -28,6 +28,12 @@ export const ENV_GROUPS: EnvGroup[] = [
         kind: "secret",
         hint: "機体の NVS（websocket.token）と同じ値にします。HTTP の MCP クライアントも Bearer でこの値を送ります。LAN に公開するときは必須です。",
       },
+      {
+        key: "BEARER_TOKEN",
+        label: "トークン（旧名）",
+        kind: "secret",
+        hint: "STACKCHAN_TOKEN が空のときだけ使われる旧名です。新しく設定するなら STACKCHAN_TOKEN を使ってください。",
+      },
       { key: "HOST", label: "WebSocket の待ち受けアドレス", placeholder: "0.0.0.0", hint: "0.0.0.0 で LAN の機体から接続できます。" },
       { key: "WS_PORT", label: "WebSocket ポート", kind: "number", placeholder: "8765" },
       { key: "MCP_HTTP_HOST", label: "MCP HTTP の待ち受けアドレス", placeholder: "127.0.0.1", hint: "既定ではこの PC からだけ接続できます。" },
@@ -123,7 +129,7 @@ export const ENV_GROUPS: EnvGroup[] = [
   },
 ];
 
-export const KNOWN_KEYS = new Set(ENV_GROUPS.flatMap((g) => g.vars.map((v) => v.key)).concat(["BEARER_TOKEN"]));
+export const KNOWN_KEYS = new Set(ENV_GROUPS.flatMap((g) => g.vars.map((v) => v.key)));
 
 export const EXTRAS = [
   { id: "tts", label: "音声合成の基本（VOICEVOX）" },

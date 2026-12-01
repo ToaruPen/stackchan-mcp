@@ -54,6 +54,16 @@ fn config_paths(state: State<'_, AppState>) -> Value {
     })
 }
 
+/// Which variables the gateway also gets from its own `.env` (names only).
+#[tauri::command]
+fn gateway_dotenv_info(state: State<'_, AppState>) -> Value {
+    let cfg = state.config();
+    json!({
+        "path": cfg.gateway_dotenv_path().map(|p| p.display().to_string()),
+        "keys": cfg.gateway_dotenv().keys().cloned().collect::<Vec<_>>(),
+    })
+}
+
 /// Read a dotenv file (for importing an existing `gateway/.env`).
 #[tauri::command]
 fn read_dotenv(path: String) -> Result<Value, String> {
@@ -77,8 +87,10 @@ fn gateway_status(state: State<'_, AppState>) -> GatewayStatus {
     state.gateway.status()
 }
 
+// async so it runs on the Tokio runtime: spawning a child process with piped
+// stdio needs a reactor on Unix, and sync commands run on the main thread.
 #[tauri::command]
-fn gateway_start(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayStatus, String> {
+async fn gateway_start(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayStatus, String> {
     let cfg = state.config();
     state.gateway.start(&app, &cfg)
 }
@@ -178,7 +190,8 @@ async fn firmware_flash_usb(app: AppHandle, state: State<'_, AppState>, request:
     if state.flashing.swap(true, Ordering::SeqCst) {
         return Err("別の書き込みが実行中です".into());
     }
-    let result = firmware::flash(&app, request).await;
+    let uv_override = state.config().launch.uv_path;
+    let result = firmware::flash(&app, request, &uv_override).await;
     state.flashing.store(false, Ordering::SeqCst);
     result
 }
@@ -280,9 +293,12 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main(app),
             "start" => {
-                let state = app.state::<AppState>();
-                let cfg = state.config();
-                let _ = state.gateway.start(app, &cfg);
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app.state::<AppState>();
+                    let cfg = state.config();
+                    state.gateway.start_logged(&app, &cfg);
+                });
             }
             "stop" => {
                 let app = app.clone();
@@ -328,9 +344,11 @@ pub fn run() {
             build_tray(app)?;
             if auto_start {
                 let handle = app.handle().clone();
-                let state = handle.state::<AppState>();
-                let cfg = state.config();
-                let _ = state.gateway.start(&handle, &cfg);
+                tauri::async_runtime::spawn(async move {
+                    let state = handle.state::<AppState>();
+                    let cfg = state.config();
+                    state.gateway.start_logged(&handle, &cfg);
+                });
             }
             Ok(())
         })
@@ -350,6 +368,7 @@ pub fn run() {
             get_config,
             save_config,
             config_paths,
+            gateway_dotenv_info,
             read_dotenv,
             detect_tools,
             gateway_status,
@@ -377,6 +396,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building StackChan Studio")
         .run(|app, event| {
+            // macOS: clicking the Dock icon brings back a window hidden to the tray.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                show_main(app);
+                return;
+            }
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 let state = app.state::<AppState>();
                 if state.gateway.is_running() {

@@ -109,6 +109,8 @@ export const api = {
   getConfig: () => invoke<StudioConfig>("get_config"),
   saveConfig: (config: StudioConfig) => invoke<StudioConfig>("save_config", { config }),
   configPaths: () => invoke<{ studio_config: string; user_defaults: string | null }>("config_paths"),
+  /** Names of variables the gateway also loads from its own .env (checkout mode). */
+  gatewayDotenvInfo: () => invoke<{ path: string | null; keys: string[] }>("gateway_dotenv_info"),
   readDotenv: (path: string) => invoke<Record<string, string>>("read_dotenv", { path }),
   detectTools: () => invoke<{ uv: string | null; stackchan_mcp: string | null }>("detect_tools"),
 

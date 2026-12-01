@@ -31,10 +31,13 @@ async fn run(t3_override: &str, args: &[String], stdin: Option<&str>, timeout: D
     cmd.args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .stdin(if stdin.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() });
+        .stdin(if stdin.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+        .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| format!("t3 を起動できません: {e}"))?;
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        pipe.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
+        // If t3 exits early (bad arguments), the write fails with a broken
+        // pipe; keep going so its own error message on stderr is reported.
+        let _ = pipe.write_all(text.as_bytes()).await;
         drop(pipe);
     }
     let output = tokio::time::timeout(timeout, child.wait_with_output())

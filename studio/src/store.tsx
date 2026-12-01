@@ -10,7 +10,7 @@ interface Toast {
 
 interface StudioContextValue {
   config: StudioConfig | null;
-  saveConfig: (next: StudioConfig) => Promise<void>;
+  saveConfig: (next: StudioConfig) => Promise<StudioConfig>;
   gateway: GatewayStatus;
   http: HttpStatus | null;
   httpError: string | null;
@@ -75,6 +75,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     async (next: StudioConfig) => {
       const saved = await api.saveConfig(next);
       setConfig(saved);
+      return saved;
     },
     [],
   );

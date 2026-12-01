@@ -31,10 +31,10 @@ const SECTIONS: { tool: string; title: string; lead: string; keys: Key[] }[] = [
     title: "LED の追従（LED stream）",
     lead: "外部の WebSocket から受けた色を LED に流すときの既定値。",
     keys: [
-      { key: "target", label: "出力先", kind: "select", default: "", options: ["", "base_ring", "port_b"] },
+      { key: "target", label: "出力先", kind: "select", default: "", options: ["", "base_ring", "port_b", "port_c"] },
       { key: "led_count", label: "LED の数", kind: "int", default: 12 },
       { key: "max_fps", label: "最大 FPS", kind: "float", default: 30 },
-      { key: "color_order", label: "色の順番", kind: "string", default: "grb" },
+      { key: "color_order", label: "色の順番", kind: "select", default: "grb", options: ["", "grb", "rgb"] },
       { key: "source_filter", label: "source の絞り込み", kind: "string", default: "" },
       { key: "frame_filter", label: "frame の絞り込み", kind: "string", default: "" },
     ],

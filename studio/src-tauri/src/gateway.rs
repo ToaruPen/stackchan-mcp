@@ -11,7 +11,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 use crate::config::{LaunchMode, StudioConfig};
-use crate::process::{background_command, kill_tree, read_lines, which};
+use crate::process::{background_command, bind_to_app_lifetime, kill_tree, read_lines, which};
 
 const MAX_LOG_LINES: usize = 3000;
 
@@ -172,6 +172,7 @@ impl GatewayManager {
 
         let cmdline = command_line(&program, &args);
         let mut child = cmd.spawn().map_err(|e| format!("ゲートウェイを起動できません: {e}"))?;
+        bind_to_app_lifetime(&child);
         let pid = child.id().unwrap_or_default();
         *self.inner.running.lock().unwrap() = Some(RunningInfo {
             pid,
@@ -211,6 +212,18 @@ impl GatewayManager {
         let status = self.status();
         let _ = app.emit("gateway-status", status.clone());
         Ok(status)
+    }
+
+    /// Start from a place that has no caller to show an error to (tray,
+    /// auto-start): failures go to the log and the status event instead.
+    /// Must run inside the async runtime (tokio needs a reactor to spawn
+    /// child processes on Unix).
+    pub fn start_logged(&self, app: &AppHandle, cfg: &StudioConfig) {
+        if let Err(err) = self.start(app, cfg) {
+            self.push_log(app, "studio", format!("起動できませんでした: {err}"));
+            *self.inner.last_exit.lock().unwrap() = Some(err);
+            let _ = app.emit("gateway-status", self.status());
+        }
     }
 
     pub async fn stop(&self, app: Option<&AppHandle>) {

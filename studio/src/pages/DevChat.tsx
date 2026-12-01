@@ -10,6 +10,9 @@ import { useAction, useStudio } from "../store";
  */
 
 const RESTING = new Set(["idle", "completed", "done", "error", "failed", "stopped", "archived"]);
+/** The agent is waiting for an answer in T3 Code: not working, but not finished either. */
+const WAITING = new Set(["waiting", "awaiting_input", "needs_input"]);
+const isWorking = (status: string) => !RESTING.has(status) && !WAITING.has(status);
 
 function statusTone(status: string): "ok" | "warn" | "off" | "error" {
   if (status === "error" || status === "failed") return "error";
@@ -64,6 +67,9 @@ export function DevChat() {
   const [attachStatus, setAttachStatus] = useState(true);
   const [attachLogs, setAttachLogs] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
+  // The thread currently on screen; late responses for other threads are dropped.
+  const selectedRef = useRef<string | null>(null);
+  selectedRef.current = selected;
   const deviceContext = useDeviceContext();
 
   const loadThreads = useCallback(async () => {
@@ -79,18 +85,24 @@ export function DevChat() {
   const loadDetail = useCallback(async (id: string) => {
     try {
       const d = await api.t3Show(id, 60);
+      if (selectedRef.current !== id) return;
       setDetail(d);
       setPending((p) => (p && d.messages.some((m) => m.role === "user" && m.text.startsWith(p.slice(0, 40))) ? null : p));
     } catch (e) {
+      if (selectedRef.current !== id) return;
       setDetail(null);
       setListError(errorText(e));
     }
   }, []);
 
+  const reloadInfo = useCallback(async () => {
+    setInfo(await api.t3Info());
+    await loadThreads();
+  }, [loadThreads]);
+
   useEffect(() => {
-    api.t3Info().then(setInfo);
-    loadThreads();
-  }, [loadThreads, config?.t3.project, config?.launch.checkout_path]);
+    reloadInfo();
+  }, [reloadInfo, config?.t3.project, config?.t3.cli_path, config?.launch.checkout_path]);
 
   useEffect(() => {
     if (selected) loadDetail(selected);
@@ -101,7 +113,7 @@ export function DevChat() {
   const status = detail?.thread.status ?? "";
   useEffect(() => {
     if (!selected) return;
-    const busyNow = !RESTING.has(status) || pending !== null;
+    const busyNow = isWorking(status) || pending !== null;
     const t = window.setInterval(() => loadDetail(selected), busyNow ? 3000 : 20000);
     return () => window.clearInterval(t);
   }, [selected, status, pending, loadDetail]);
@@ -115,9 +127,9 @@ export function DevChat() {
     if (!text) return;
     const context = attachStatus ? `\n\n${await deviceContext(attachLogs)}` : "";
     const message = `${text}${context}`;
-    await run("send", async () => {
-      setPending(text);
-      setDraft("");
+    setPending(text);
+    setDraft("");
+    const ok = await run("send", async () => {
       if (selected) {
         await api.t3Send(selected, message);
         await loadDetail(selected);
@@ -126,8 +138,15 @@ export function DevChat() {
         await loadThreads();
         setSelected(started.threadId);
       }
+      return true;
     });
-    if (!selected) setPending(null);
+    if (!ok) {
+      // Nothing reached T3 Code: give the text back so it can be resent.
+      setPending(null);
+      setDraft(text);
+    } else if (!selected) {
+      setPending(null);
+    }
   };
 
   const projectMissing = listError?.includes("No T3 Code project matches");
@@ -146,7 +165,7 @@ export function DevChat() {
             <Button busy={busy === "open"} disabled={!info?.cli} onClick={() => run("open", () => api.t3OpenApp())}>
               T3 Code で開く
             </Button>
-            <Button busy={busy === "reload"} onClick={() => run("reload", async () => { await loadThreads(); if (selected) await loadDetail(selected); })}>
+            <Button busy={busy === "reload"} onClick={() => run("reload", async () => { await reloadInfo(); if (selected) await loadDetail(selected); })}>
               更新
             </Button>
           </>
@@ -211,7 +230,7 @@ export function DevChat() {
             )}
             {detail?.messages.map((m, i) => <MessageBubble key={`${m.runId ?? "x"}-${i}`} m={m} />)}
             {pending && <MessageBubble m={{ role: "user", runId: null, text: pending }} />}
-            {(pending || (detail && !RESTING.has(detail.thread.status))) && <div className="typing">エージェントが作業中…</div>}
+            {(pending || (detail && isWorking(detail.thread.status))) && <div className="typing">エージェントが作業中…</div>}
           </div>
 
           <div className="composer">

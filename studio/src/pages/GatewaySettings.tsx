@@ -52,6 +52,7 @@ export function GatewaySettings() {
   const { busy, run } = useAction();
   const [draft, setDraft] = useState<StudioConfig | null>(null);
   const [tools, setTools] = useState<{ uv: string | null; stackchan_mcp: string | null } | null>(null);
+  const [dotenv, setDotenv] = useState<{ path: string | null; keys: string[] }>({ path: null, keys: [] });
   const [newKey, setNewKey] = useState("");
 
   useEffect(() => {
@@ -60,6 +61,9 @@ export function GatewaySettings() {
   useEffect(() => {
     api.detectTools().then(setTools);
   }, []);
+  useEffect(() => {
+    api.gatewayDotenvInfo().then(setDotenv).catch(() => setDotenv({ path: null, keys: [] }));
+  }, [config]);
 
   const dirty = useMemo(() => JSON.stringify(draft) !== JSON.stringify(config), [draft, config]);
   if (!draft) return null;
@@ -77,7 +81,9 @@ export function GatewaySettings() {
     run(
       "save",
       async () => {
-        await saveConfig(draft);
+        const saved = await saveConfig(draft);
+        // The backend returns env keys sorted; adopt it so the form is no longer "dirty".
+        setDraft(structuredClone(saved));
         if (restart && gateway.running) {
           await api.gatewayStop();
           await api.gatewayStart();
@@ -134,6 +140,13 @@ export function GatewaySettings() {
           </>
         }
       />
+
+      {dotenv.path && dotenv.keys.length > 0 && (
+        <Notice>
+          ゲートウェイは <code>{dotenv.path}</code> も読み込みます。ここで空欄の項目には、そのファイルの値が使われます（
+          {dotenv.keys.join(", ")}）。
+        </Notice>
+      )}
 
       <Card title="起動方法">
         <div className="segmented">

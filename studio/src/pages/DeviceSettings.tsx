@@ -68,6 +68,8 @@ interface Snapshot {
   fallbackUrl: string;
   tokenSet: boolean | null;
   connectedUrl: string | null;
+  /** Keys pinned by the firmware build (CONFIG_FORCE_*); writes to them are ignored. */
+  forcedKeys: string[];
 }
 
 const EMPTY: Snapshot = {
@@ -84,6 +86,7 @@ const EMPTY: Snapshot = {
   fallbackUrl: "",
   tokenSet: null,
   connectedUrl: null,
+  forcedKeys: [],
 };
 
 async function safe(name: string): Promise<unknown> {
@@ -123,6 +126,11 @@ function ConnectionCard({ snap, reload }: { snap: Snapshot; reload: () => void }
 
   return (
     <Card title="接続先（機体の NVS）">
+      {snap.forcedKeys.length > 0 && (
+        <Notice tone="warn">
+          このファームウェアはビルド時の設定で {snap.forcedKeys.join(", ")} を固定しています。ここで書き換えても機体は使いません。
+        </Notice>
+      )}
       <dl className="kv">
         <dt>いま接続している URL</dt>
         <dd className="mono">{snap.connectedUrl ?? "—"}</dd>
@@ -190,6 +198,10 @@ export function DeviceSettings() {
       fallbackUrl: String(findKey(conn, ["fallback_url"]) ?? ""),
       tokenSet: asBool(findKey(conn, ["token_set"])),
       connectedUrl: (findKey(conn, ["connected_url"]) as string | null | undefined) ?? null,
+      forcedKeys: (() => {
+        const v = findKey(conn, ["forced_keys"]);
+        return Array.isArray(v) ? v.filter((k): k is string => typeof k === "string") : [];
+      })(),
     };
     setSnap(next);
     setOffTimeout(next.offTimeout === null ? "" : String(next.offTimeout));
@@ -266,7 +278,7 @@ export function DeviceSettings() {
                   onClick={() => {
                     const on = Number(chargeOn);
                     const off = Number(chargeOff);
-                    const valid = Number.isInteger(on) && Number.isInteger(off) && on >= 0 && off <= 100 && on < off;
+                    const valid = chargeOn.trim() !== "" && chargeOff.trim() !== "" && Number.isInteger(on) && Number.isInteger(off) && on >= 0 && off <= 100 && on < off;
                     if (!valid) return run("thr", async () => { throw new Error("0〜100 の整数で、開始 < 停止 にしてください"); });
                     return run("thr", setAndReload("set_charge_thresholds", { on_below: on, off_above: off }), "しきい値を保存しました");
                   }}
@@ -296,7 +308,13 @@ export function DeviceSettings() {
                 <Button
                   busy={busy === "torque"}
                   disabled={snap.torqueRelease === null}
-                  onClick={() => run("torque", setAndReload("set_auto_torque_release", { enabled: snap.torqueRelease ?? true, timeout_ms: Number(torqueMs) }), "保存しました")}
+                  onClick={() => {
+                    const ms = Number(torqueMs);
+                    if (torqueMs.trim() === "" || !Number.isInteger(ms) || ms < 500 || ms > 600000) {
+                      return run("torque", async () => { throw new Error("500〜600000 の整数を入れてください"); });
+                    }
+                    return run("torque", setAndReload("set_auto_torque_release", { enabled: snap.torqueRelease ?? true, timeout_ms: ms }), "保存しました");
+                  }}
                 >
                   適用
                 </Button>

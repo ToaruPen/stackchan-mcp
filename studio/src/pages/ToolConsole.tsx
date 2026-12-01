@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { api, type ToolInfo, type ToolResult } from "../api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, resultError, type ToolInfo, type ToolResult } from "../api";
 import { ResultView } from "../components/ResultView";
 import { buildArguments, SchemaForm, useSchemaForm } from "../components/SchemaForm";
 import { Button, Card, JsonView, Notice, PageHeader } from "../components/ui";
@@ -25,10 +25,17 @@ export function ToolConsole() {
       setTools(list);
     });
 
+  // Fetch the list once each time the gateway comes up; the refresh button retries.
+  const gatewayUp = !!http;
+  const autoLoaded = useRef(false);
   useEffect(() => {
-    if (http && tools.length === 0) load();
+    if (gatewayUp && !autoLoaded.current) {
+      autoLoaded.current = true;
+      load();
+    }
+    if (!gatewayUp) autoLoaded.current = false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [http]);
+  }, [gatewayUp]);
 
   const tool = tools.find((t) => t.name === selected);
   const [state, setState] = useSchemaForm(tool?.inputSchema);
@@ -94,7 +101,7 @@ export function ToolConsole() {
                 </div>
               </Card>
               {result && (
-                <Card title={result.isError ? "結果（エラー）" : "結果"}>
+                <Card title={resultError(result) ? `結果（エラー: ${resultError(result)}）` : "結果"}>
                   {lastArgs && (
                     <details className="details">
                       <summary>送った引数</summary>

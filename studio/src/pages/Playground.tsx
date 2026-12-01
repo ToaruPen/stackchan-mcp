@@ -58,8 +58,10 @@ function HeadCard() {
           onClick={() =>
             run("read", async () => {
               const angles = (await callChecked("get_head_angles")) as Record<string, number> | null;
-              if (angles && typeof angles.yaw === "number") setYaw(Math.round(angles.yaw));
-              if (angles && typeof angles.pitch === "number") setPitch(Math.round(angles.pitch));
+              // The firmware can report pitch up to 88; move_head accepts 5..85.
+              const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.round(v)));
+              if (angles && typeof angles.yaw === "number") setYaw(clamp(angles.yaw, -90, 90));
+              if (angles && typeof angles.pitch === "number") setPitch(clamp(angles.pitch, 5, 85));
             })
           }
         >
