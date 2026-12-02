@@ -373,3 +373,19 @@ async def test_bare_call_right_after_a_reply_naming_the_robot_wakes(monkeypatch:
     note_robot_speech("スタックちゃん、こんにちは！きょうはいいてんきだね")
     assert (await mode.handle_utterance("スタックちゃん")).kind == "wake"
 
+
+@pytest.mark.asyncio
+async def test_echoed_name_does_not_turn_the_sentence_tail_into_a_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The robot's own "スタックちゃん、こんにちは" heard back in pieces is not a call plus request."""
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, sent = make_mode(monkeypatch)
+    note_robot_speech("スタックちゃん、こんにちは！")
+    assert (await mode.handle_utterance("スタックちゃん")).kind == "wake"
+    assert (await mode.handle_utterance("こんにちは")).kind == "ignore"
+    # A real request after the call still goes through.
+    assert (await mode.handle_utterance("今日の天気は？")).kind == "command"
+    await asyncio.sleep(0)
+    assert sent == ["今日の天気は"]
+

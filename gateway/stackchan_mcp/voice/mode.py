@@ -83,17 +83,18 @@ def _speech_key(text: str) -> str:
     return "".join(ch for ch in norm if ch.isalnum())
 
 
-def _is_own_voice(text: str, wake_words: tuple[str, ...] = ()) -> bool:
+def _is_own_voice(text: str, wake_words: tuple[str, ...] = (), *, strict: bool = False) -> bool:
     """Did the microphone just hear the robot itself?
 
     Only when speech also plays on a PC speaker: the robot's own speaker is
     not heard back (its microphone is off while it talks). The utterance
     must be part of something the robot said a moment ago and either a
-    large share of it (``OWN_VOICE_MIN_SHARE``) or, for a long phrase,
-    clause-sized (``OWN_VOICE_MIN_CHARS``): echoes of long replies come
-    back split at pauses. A short answer such as "紅茶" to
+    large share of it (``OWN_VOICE_MIN_SHARE``) or at least
+    ``OWN_VOICE_MIN_CHARS`` long: echoes of long replies come back split
+    at pauses. A short answer such as "紅茶" to
     "コーヒーと紅茶どっちがいい？" stays the user's, and so does a bare
-    call of the robot's name, which it often says itself.
+    call of the robot's name, which it often says itself. ``strict``:
+    any part of recent robot speech counts (see ``VoiceMode``).
     """
     from ..tts.local_speaker import tts_output
     from ..tts.orchestrator import recent_robot_speech
@@ -105,14 +106,20 @@ def _is_own_voice(text: str, wake_words: tuple[str, ...] = ()) -> bool:
         return False
     for said in recent_robot_speech(OWN_VOICE_WINDOW_S):
         key = _speech_key(said)
-        if not key or heard not in key:
-            continue
-        needed = OWN_VOICE_MIN_SHARE * len(key)
-        if len(key) >= 2 * OWN_VOICE_MIN_CHARS:
-            needed = min(needed, OWN_VOICE_MIN_CHARS)
-        if len(heard) >= needed:
+        if key and heard in key and (strict or len(heard) >= min(OWN_VOICE_MIN_SHARE * len(key), OWN_VOICE_MIN_CHARS)):
             return True
     return False
+
+
+def _name_echoes_robot(text: str) -> bool:
+    """Is ``text`` (a bare call of the name) also in what the robot just said?"""
+    from ..tts.local_speaker import tts_output
+    from ..tts.orchestrator import recent_robot_speech
+
+    if tts_output() == "device":
+        return False
+    heard = _speech_key(text)
+    return bool(heard) and any(heard in _speech_key(said) for said in recent_robot_speech(OWN_VOICE_WINDOW_S))
 
 
 def _env_float(name: str, default: float) -> float:
@@ -248,6 +255,7 @@ class VoiceMode:
         # True once the robot speaks something other than an acknowledgement.
         self._reply_spoken = False
         self._dropped_echo = 0
+        self._name_maybe_echo = False
         self._restart_backoff_s = 1.0
         # status
         self._capture_state = "stopped"
@@ -559,7 +567,11 @@ class VoiceMode:
             logger.debug("voice mode dropped utterance while speaking: %s", text)
             self._recent.append({"at": time.time(), "text": text, "decision": "dropped_while_speaking"})
             return Decision("ignore")
-        if _is_own_voice(text, self._config.wake_words):
+        now = asyncio.get_running_loop().time()
+        # After a bare call that may have been the robot saying its own name,
+        # the rest of its sentence must not become the follow-up request.
+        strict = self._name_maybe_echo and self._wake.armed_at(now)
+        if _is_own_voice(text, self._config.wake_words, strict=strict):
             # The microphone heard the robot (e.g. from a PC speaker) after
             # it finished; taken as a request it would answer itself.
             self._dropped_echo += 1
@@ -579,6 +591,7 @@ class VoiceMode:
         if decision.kind != "ignore":
             self._wake_log.append(entry)
         logger.info("voice mode heard (%s): %s", decision.kind, text)
+        self._name_maybe_echo = decision.kind == "wake" and _name_echoes_robot(text)
         if decision.kind == "wake":
             self._wakes += 1
             logger.info("voice mode: called (%s)", text)
