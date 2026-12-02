@@ -55,6 +55,19 @@ TTS_START_TRANSITION_DELAY_S = 0.05
 TTS_PLAYBACK_LEAD_FRAMES = 8
 
 
+_WIFI_SET_POWER_SAVE_TOOL = "self.wifi.set_power_save"
+
+
+def _device_has_tool(esp32: Any, name: str) -> bool:
+    """Did the default device list ``name`` in its tools?"""
+    if not callable(getattr(esp32, "call_tool", None)):
+        return False
+    tools = getattr(getattr(esp32, "connection", None), "tools", None)
+    return isinstance(tools, list) and any(
+        isinstance(tool, dict) and tool.get("name") == name for tool in tools
+    )
+
+
 @asynccontextmanager
 async def _radio_awake_for_speech(esp32: Any, device_id: str | None) -> AsyncIterator[None]:
     """Keep the device's Wi-Fi out of power save while it speaks.
@@ -64,20 +77,19 @@ async def _radio_awake_for_speech(esp32: Any, device_id: str | None) -> AsyncIte
     while it streams fast, which is why speech sounded smooth only while
     face follow was tracking someone. Best effort: a device or test double
     without the power-save tool just speaks as before.
+
+    The lease is keyed on the ``ESP32Manager`` (``gateway.esp32``), the
+    object the camera stream, face follow and head lane lease on: leases
+    are refcounted per object, and separate keys for one radio would each
+    restore their own saved mode over the other's. ``device_id`` is not
+    used for that reason; the other holders also target the default device.
     """
-    if device_id is None:
-        connection = getattr(esp32, "connection", None)
-    else:
-        target = getattr(esp32, "_target_connection", None)
-        try:
-            connection = target(device_id) if callable(target) else None
-        except Exception:
-            connection = None
-    if connection is None or not callable(getattr(connection, "call_tool", None)):
-        yield
+    del device_id
+    if not _device_has_tool(esp32, _WIFI_SET_POWER_SAVE_TOOL):
+        yield  # older firmware (or a test double): nothing to lease
         return
     try:
-        await acquire_wifi_power_save(connection)
+        await acquire_wifi_power_save(esp32)
     except Exception as exc:  # never block speech on it
         logger.debug("speech wifi power-save lease failed: %s", exc)
         yield
@@ -86,7 +98,7 @@ async def _radio_awake_for_speech(esp32: Any, device_id: str | None) -> AsyncIte
         yield
     finally:
         try:
-            await release_wifi_power_save(connection)
+            await release_wifi_power_save(esp32)
         except Exception as exc:
             logger.debug("speech wifi power-save release failed: %s", exc)
 
@@ -688,7 +700,7 @@ async def send_pcm_audio(
 
     sent = 0
     push_error: ConnectionError | None = None
-    async with lock_ctx, _radio_awake_for_speech(gateway.esp32, device_id):
+    async with _radio_awake_for_speech(gateway.esp32, device_id), lock_ctx:
         try:
             await _send_tts_state_for_device(gateway.esp32, "start", device_id)
         except ConnectionError as exc:
@@ -937,7 +949,7 @@ async def send_pcm_stream(
         next_send_time = max(next_send_time, loop.time() - lead_s) + frame_period_s
         return True
 
-    async with lock_ctx, _radio_awake_for_speech(gateway.esp32, None):
+    async with _radio_awake_for_speech(gateway.esp32, None), lock_ctx:
         try:
             await gateway.esp32.send_tts_state("start")
         except ConnectionError as exc:

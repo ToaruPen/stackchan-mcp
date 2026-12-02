@@ -654,11 +654,16 @@ async def test_stream_keeps_device_wifi_awake_while_speaking(fake_opuslib):
     esp32 = _FakeESP32(connected=True)
 
     class _Connection:
-        async def call_tool(self, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], None]:
-            esp32.events.append(("call_tool", (name, args["mode"])))
-            return {"ok": True, "previous": "max_modem", "current": args["mode"]}, None
+        # The device lists the power-save tool, so speech takes a lease.
+        tools = [{"name": "self.wifi.set_power_save"}]
 
+    async def call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], None]:
+        esp32.events.append(("call_tool", (name, args["mode"])))
+        return {"ok": True, "previous": "max_modem", "current": args["mode"]}, None
+
+    # Leases are keyed on the manager (gateway.esp32), like the camera's.
     esp32.connection = _Connection()  # type: ignore[attr-defined]
+    esp32.call_tool = call_tool  # type: ignore[attr-defined]
 
     async def producer() -> AsyncIterator[bytes]:
         yield b"\x01\x00" * SAMPLES_PER_FRAME
@@ -675,3 +680,23 @@ async def test_stream_keeps_device_wifi_awake_while_speaking(fake_opuslib):
         ("tts_state", "stop"),
         ("call_tool", ("self.wifi.set_power_save", "max_modem")),
     ]
+
+
+@pytest.mark.asyncio
+async def test_stream_skips_wifi_lease_without_the_device_tool(fake_opuslib):
+    """Firmware that does not list ``self.wifi.set_power_save`` gets no extra round-trips."""
+    esp32 = _FakeESP32(connected=True)
+    calls: list[str] = []
+
+    async def call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], None]:
+        calls.append(name)
+        return {}, None
+
+    esp32.connection = type("Conn", (), {"tools": [{"name": "self.audio_speaker.set_volume"}]})()  # type: ignore[attr-defined]
+    esp32.call_tool = call_tool  # type: ignore[attr-defined]
+
+    async def producer() -> AsyncIterator[bytes]:
+        yield b"\x01\x00" * SAMPLES_PER_FRAME
+
+    await send_pcm_stream(_FakeGateway(esp32), producer())
+    assert calls == []
