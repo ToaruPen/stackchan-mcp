@@ -467,8 +467,24 @@ async def test_echo_tail_with_a_spaced_name(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
     mode, sent = make_mode(monkeypatch)
-    note_robot_speech("Stack Chan, let's take a walk")
+    note_robot_speech("Stack Chan, it is a very nice day today, go")
     assert (await mode.handle_utterance("stack chan")).kind == "wake"
-    assert (await mode.handle_utterance("let's take a walk")).kind == "ignore"
+    assert mode._echo_tails == [["itisaverynicedaytoday", "go"]]
+    assert (await mode.handle_utterance("it is a very nice day today")).kind == "ignore"
+    assert (await mode.handle_utterance("go")).kind == "ignore"
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_short_echo_clause_after_a_piece_dropped_during_the_ack(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, sent = make_mode(monkeypatch)
+    note_robot_speech("スタックちゃん、こんにちは、げんき？")
+    assert (await mode.handle_utterance("スタックちゃん")).kind == "wake"
+    async with mode._gateway.esp32.connection.tts_lock:  # the "うん！" plays
+        assert (await mode.handle_utterance("こんにちは")).kind == "ignore"
+    assert (await mode.handle_utterance("げんき")).kind == "ignore"
     assert sent == []
 

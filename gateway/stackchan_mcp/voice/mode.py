@@ -145,18 +145,21 @@ def _name_echo_tails(text: str) -> list[list[str]]:
     return tails
 
 
-def _match_clauses(heard: str, clauses: list[str]) -> int | None:
+def _match_clauses(heard: str, clauses: list[str], *, pieces_skipped: bool) -> int | None:
     """Index just past consecutive whole clauses that spell ``heard``, or None.
 
     A match at the front of ``clauses`` may be short (the next piece of the
-    echo). A match further on (pieces were skipped) must be at least
-    ``OWN_VOICE_MIN_CHARS`` long, so a one-word answer naming a choice the
-    robot listed ("コーヒー、紅茶、どっちがすき？" -> "紅茶") stays the
-    user's. Pieces a recogniser cuts inside a clause (no punctuation) are
-    not matched here; short ones may get through as requests.
+    echo). A short match further on counts only when ``pieces_skipped``
+    (an utterance was dropped since the call, e.g. during the
+    acknowledgement, so the echo moved on unseen); otherwise it must be at
+    least ``OWN_VOICE_MIN_CHARS`` long, so naming a choice the robot listed
+    ("コーヒー、紅茶、どっちがすき？" -> "紅茶") stays the user's. Text alone
+    cannot always tell: naming the first choice, or any choice after a
+    dropped utterance, is taken for the echo. Pieces a recogniser cuts
+    inside a clause (no punctuation) are not matched here.
     """
     for i in range(len(clauses)):
-        if i > 0 and len(heard) < OWN_VOICE_MIN_CHARS:
+        if i > 0 and not pieces_skipped and len(heard) < OWN_VOICE_MIN_CHARS:
             break
         joined = ""
         for j in range(i, len(clauses)):
@@ -305,6 +308,7 @@ class VoiceMode:
         # words that followed it, and until when they may come back.
         self._echo_tails: list[list[str]] = []
         self._echo_tails_until = 0.0
+        self._dropped_since_call = False
         self._restart_backoff_s = 1.0
         # status
         self._capture_state = "stopped"
@@ -491,7 +495,7 @@ class VoiceMode:
             return False
         remaining: list[list[str]] = []
         for tail in self._echo_tails:
-            end = _match_clauses(heard, tail)
+            end = _match_clauses(heard, tail, pieces_skipped=self._dropped_since_call)
             if end is not None:
                 remaining.append(tail[end:])
         if not remaining:
@@ -641,6 +645,7 @@ class VoiceMode:
         self._last_utterance = text
         if self._speaking():
             self._dropped_while_speaking += 1
+            self._dropped_since_call = True
             logger.debug("voice mode dropped utterance while speaking: %s", text)
             self._recent.append({"at": time.time(), "text": text, "decision": "dropped_while_speaking"})
             return Decision("ignore")
@@ -651,6 +656,7 @@ class VoiceMode:
             # The microphone heard the robot (e.g. from a PC speaker) after
             # it finished; taken as a request it would answer itself.
             self._dropped_echo += 1
+            self._dropped_since_call = True
             logger.info("voice mode ignored its own voice: %s", text)
             self._recent.append({"at": time.time(), "text": text, "decision": "own_voice"})
             return Decision("ignore")
@@ -669,6 +675,7 @@ class VoiceMode:
         logger.info("voice mode heard (%s): %s", decision.kind, text)
         if decision.kind == "wake":
             self._echo_tails = _name_echo_tails(text)
+            self._dropped_since_call = False
             self._echo_tails_until = now + self._wake.follow_up_s
         else:
             self._echo_tails = []
