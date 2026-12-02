@@ -416,3 +416,34 @@ async def test_echo_tail_check_ends_with_the_follow_up_window(monkeypatch: pytes
     assert mode._is_echo_tail("こんにちは", later) is False
     assert mode._echo_tails == []
 
+
+@pytest.mark.asyncio
+async def test_echo_tail_survives_skipped_pieces_and_the_acknowledgement(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A long middle piece caught elsewhere, then the ack ending, still leave the tail tracked."""
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, sent = make_mode(monkeypatch)
+    note_robot_speech("スタックちゃん、きょうはいいてんきだね、さんぽしよう")
+    assert (await mode.handle_utterance("スタックちゃん")).kind == "wake"
+    now = asyncio.get_running_loop().time()
+    mode._ack_playing = True
+    async with mode._gateway.esp32.connection.tts_lock:  # the "うん！"
+        mode._rearm_due(now)
+    mode._ack_playing = False
+    mode._rearm_due(now + 1)
+    assert (await mode.handle_utterance("きょうはいいてんきだね")).kind == "ignore"
+    assert (await mode.handle_utterance("さんぽしよう")).kind == "ignore"
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_echo_tail_after_a_second_mention_of_the_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, sent = make_mode(monkeypatch)
+    note_robot_speech("スタックちゃんはね、スタックちゃん、ねむい")
+    assert (await mode.handle_utterance("スタックちゃん")).kind == "wake"
+    assert (await mode.handle_utterance("ねむい")).kind == "ignore"
+

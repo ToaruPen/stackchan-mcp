@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -72,6 +73,8 @@ OWN_VOICE_MIN_SHARE = 0.4
 #: clause-sized pieces, each a small share of the phrase. Short answers
 #: ("コウチャ") stay below it.
 OWN_VOICE_MIN_CHARS = 7
+#: Where speech pauses, so where a recogniser splits an echo into pieces.
+_CLAUSE_SPLIT = re.compile(r"[、。，．,.！!？?…\s]+")
 
 
 def _speech_key(text: str) -> str:
@@ -111,12 +114,13 @@ def _is_own_voice(text: str, wake_words: tuple[str, ...] = ()) -> bool:
     return False
 
 
-def _name_echo_tails(text: str) -> list[str]:
+def _name_echo_tails(text: str) -> list[list[str]]:
     """If the bare call ``text`` is also the robot's own name in what it just
-    said, the words that followed the name there (comparable form).
+    said, the clauses that followed the name there (comparable form).
 
-    Those words may come back next as a separate piece of the same echo;
-    they must not become the request that follows the call.
+    Those clauses may come back as further pieces of the same echo (a
+    recogniser splits speech at pauses, i.e. at punctuation); they must not
+    become the request that follows the call.
     """
     from ..tts.local_speaker import tts_output
     from ..tts.orchestrator import recent_robot_speech
@@ -124,13 +128,33 @@ def _name_echo_tails(text: str) -> list[str]:
     if tts_output() == "device":
         return []
     heard = _speech_key(text)
-    tails: list[str] = []
+    tails: list[list[str]] = []
+    if not heard:
+        return tails
     for said in recent_robot_speech(OWN_VOICE_WINDOW_S):
-        key = _speech_key(said)
-        at = key.find(heard) if heard else -1
-        if at >= 0 and key[at + len(heard):]:
-            tails.append(key[at + len(heard):])
+        clauses = [k for k in (_speech_key(c) for c in _CLAUSE_SPLIT.split(said)) if k]
+        for i, clause in enumerate(clauses):
+            at = clause.find(heard)
+            while at >= 0:  # every place the robot said its name
+                rest = clause[at + len(heard):]
+                tail = ([rest] if rest else []) + clauses[i + 1:]
+                if tail:
+                    tails.append(tail)
+                at = clause.find(heard, at + 1)
     return tails
+
+
+def _match_clauses(heard: str, clauses: list[str]) -> int | None:
+    """Index just past consecutive whole clauses that spell ``heard``, or None."""
+    for i in range(len(clauses)):
+        joined = ""
+        for j in range(i, len(clauses)):
+            joined += clauses[j]
+            if joined == heard:
+                return j + 1
+            if len(joined) >= len(heard):
+                break
+    return None
 
 
 def _env_float(name: str, default: float) -> float:
@@ -268,7 +292,7 @@ class VoiceMode:
         self._dropped_echo = 0
         # After a call that may have been the robot saying its own name: the
         # words that followed it, and until when they may come back.
-        self._echo_tails: list[str] = []
+        self._echo_tails: list[list[str]] = []
         self._echo_tails_until = 0.0
         self._restart_backoff_s = 1.0
         # status
@@ -439,23 +463,37 @@ class VoiceMode:
                 self._pcm_queue.put_nowait(pcm)
 
     def _is_echo_tail(self, text: str, now: float) -> bool:
-        """Is ``text`` the next piece of the robot's own sentence after an
-        echoed call of its name? (Consumed piece by piece.)"""
+        """Is ``text`` a piece of the robot's own sentence that followed an
+        echoed call of its name?
+
+        A piece is one or more whole clauses; pieces may be skipped
+        (dropped while the robot spoke, or by another check), so a match
+        anywhere in what is left counts and the tail continues after it. A
+        word that is only part of a clause (an answer such as "紅茶") is not
+        an echo piece.
+        """
         if not self._echo_tails or now > self._echo_tails_until:
             self._echo_tails = []
             return False
         heard = _speech_key(text)
+        if not heard:
+            return False
+        remaining: list[list[str]] = []
         for tail in self._echo_tails:
-            if heard and tail.startswith(heard):
-                self._echo_tails = [t[len(heard):] for t in self._echo_tails if t.startswith(heard) and t[len(heard):]]
-                return True
-        return False
+            end = _match_clauses(heard, tail)
+            if end is not None:
+                remaining.append(tail[end:])
+        if not remaining:
+            return False
+        self._echo_tails = [t for t in remaining if t]
+        return True
 
     def _open_conversation(self, now: float) -> None:
         """The robot just stopped talking: if it was answering a request, let
         the next utterance be a request without the robot's name."""
         reply_spoken, self._reply_spoken = self._reply_spoken, False
-        self._echo_tails = []
+        if reply_spoken:  # not when only the acknowledgement ended
+            self._echo_tails = []
         if (
             reply_spoken  # not just the quick acknowledgement
             and self._config.conversation_s > 0
@@ -596,7 +634,9 @@ class VoiceMode:
             self._recent.append({"at": time.time(), "text": text, "decision": "dropped_while_speaking"})
             return Decision("ignore")
         now = asyncio.get_running_loop().time()
-        if _is_own_voice(text, self._config.wake_words) or self._is_echo_tail(text, now):
+        # The echo-tail check first: it also moves past pieces the general
+        # own-voice check would catch, so later short pieces still match.
+        if self._is_echo_tail(text, now) or _is_own_voice(text, self._config.wake_words):
             # The microphone heard the robot (e.g. from a PC speaker) after
             # it finished; taken as a request it would answer itself.
             self._dropped_echo += 1
