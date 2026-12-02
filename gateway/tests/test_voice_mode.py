@@ -221,7 +221,7 @@ async def test_call_plays_a_cached_acknowledgement(monkeypatch: pytest.MonkeyPat
         return {}
 
     monkeypatch.setattr(orchestrator, "send_pcm_audio", fake_send)
-    mode._ack_clips = [b"un", b"etto"]
+    mode._ack_clips = [("うん！", b"un"), ("えっとね", b"etto")]
     await mode.handle_utterance("スタックチャン、歌って")
     await mode.handle_utterance("スタックチャン")
     for _ in range(3):
@@ -275,6 +275,7 @@ def _clear_robot_speech():
 async def test_own_voice_heard_after_speaking_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
     from stackchan_mcp.tts.orchestrator import note_robot_speech
 
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")  # the robot is heard from a PC speaker
     mode, sent = make_mode(monkeypatch)
     mode._wake.arm(asyncio.get_running_loop().time(), 20)  # in a conversation
     note_robot_speech("うん！")
@@ -299,3 +300,49 @@ async def test_acknowledgement_alone_does_not_open_a_conversation(monkeypatch: p
     mode._ack_playing = False
     mode._rearm_due(now + 1)
     assert (await mode.handle_utterance("ねえねえ")).kind == "ignore"
+
+
+@pytest.mark.asyncio
+async def test_short_answer_inside_the_robots_question_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, sent = make_mode(monkeypatch)
+    mode._wake.arm(asyncio.get_running_loop().time(), 20)
+    note_robot_speech("🤔 スタックちゃん、コーヒーとこうちゃ、どっちがいい？")
+    assert (await mode.handle_utterance("こうちゃ")).kind == "command"
+    await asyncio.sleep(0)
+    assert sent == ["こうちゃ"]
+
+
+@pytest.mark.asyncio
+async def test_own_voice_check_is_off_without_a_pc_speaker(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.delenv("STACKCHAN_TTS_OUTPUT", raising=False)
+    mode, sent = make_mode(monkeypatch)
+    mode._wake.arm(asyncio.get_running_loop().time(), 20)
+    note_robot_speech("うん！")
+    assert (await mode.handle_utterance("うん。")).kind == "command"
+
+
+@pytest.mark.asyncio
+async def test_acknowledgement_records_the_phrase_it_played(monkeypatch: pytest.MonkeyPatch) -> None:
+    import stackchan_mcp.tts.orchestrator as orchestrator
+
+    mode, _ = make_mode(monkeypatch)
+    mode._config.ack_phrases = ("うん！", "えっとね")
+
+    async def synth(text: str, **kw: Any) -> bytes:
+        if text == "うん！":
+            raise RuntimeError("engine hiccup")
+        return text.encode()
+
+    async def fake_send(gateway: Any, pcm: bytes, **kw: Any) -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(orchestrator, "synthesize_pcm", synth)
+    monkeypatch.setattr(orchestrator, "send_pcm_audio", fake_send)
+    await mode._prepare_ack_clips()
+    await mode._play_ack()
+    assert orchestrator.recent_robot_speech(5) == ["えっとね"]

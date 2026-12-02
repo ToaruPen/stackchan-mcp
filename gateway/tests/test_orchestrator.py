@@ -1021,3 +1021,23 @@ async def test_failed_say_does_not_block_the_next(monkeypatch):
         synthesize_and_send({"text": "good"}, gateway=_FakeGateway(esp32), registry=reg), timeout=5
     )
     assert result["spoke"] is True
+
+
+@pytest.mark.asyncio
+async def test_emoji_only_say_waits_for_earlier_sentences(monkeypatch):
+    """say("😊") after a sentence changes the face only once that sentence is spoken."""
+    import stackchan_mcp.tts.orchestrator as orchestrator
+
+    monkeypatch.setattr(orchestrator, "encode_opus_frames", lambda pcm, **kw: iter([pcm[:2]]))
+    monkeypatch.setattr(orchestrator, "TTS_STOP_FACE_REDISPATCH_SETTLE_DELAY_S", 0)
+    esp32 = _FakeESP32(connected=True)
+    reg = EngineRegistry()
+    reg.register(_SlowFirstEngine())
+
+    first = asyncio.create_task(synthesize_and_send({"text": "first"}, gateway=_FakeGateway(esp32), registry=reg))
+    await asyncio.sleep(0)
+    face = asyncio.create_task(synthesize_and_send({"text": "😊"}, gateway=_FakeGateway(esp32), registry=reg))
+    await asyncio.gather(first, face)
+
+    kinds = [kind for kind, _ in esp32.events if kind in ("frame", "tool")]
+    assert kinds.index("frame") < kinds.index("tool")

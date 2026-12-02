@@ -242,7 +242,11 @@ class _SpeechQueue:
 _speech_queues: dict[tuple[int, str | None], _SpeechQueue] = {}
 
 
-def _speech_queue(device_id: str | None) -> _SpeechQueue:
+def _speech_queue(device_id: str | None, esp32: Any = None) -> _SpeechQueue:
+    # No device_id means the default device: share its queue.
+    if device_id is None:
+        default = getattr(esp32, "default_device_id", None)
+        device_id = default if isinstance(default, str) else None
     key = (id(asyncio.get_running_loop()), device_id)
     queue = _speech_queues.get(key)
     if queue is None:
@@ -590,11 +594,19 @@ async def synthesize_and_send(
 
     if not tts_text.strip():
         if face is not None:
-            face_dispatched, face_error = await _try_set_avatar_face_with_tts_lock(
-                gateway,
-                face,
-                device_id,
-            )
+            # Keep arrival order: the face must not change ahead of
+            # sentences sent before it.
+            order = _speech_queue(device_id, gateway.esp32)
+            ticket = order.take()
+            try:
+                await order.wait_turn(ticket)
+                face_dispatched, face_error = await _try_set_avatar_face_with_tts_lock(
+                    gateway,
+                    face,
+                    device_id,
+                )
+            finally:
+                await order.finish(ticket)
         logger.info(
             "say(): engine=%s speaker=%s speech skipped: text empty after "
             "emoji strip",
@@ -649,7 +661,7 @@ async def synthesize_and_send(
     # second say() can synthesise while the first plays; without a ticket a
     # short second sentence that finished synthesising first would jump
     # the queue and be spoken first.
-    order = _speech_queue(device_id)
+    order = _speech_queue(device_id, gateway.esp32)
     ticket = order.take()
     try:
         return await _synthesize_and_send_in_order(
@@ -731,7 +743,6 @@ async def _synthesize_and_send_in_order(
 
     # Wait until every earlier say() on this device has been spoken.
     await order.wait_turn(ticket)
-    note_robot_speech(tts_text)
 
     # Hand the PCM off to the shared encode-and-push path. Engines that
     # have already resampled to DEVICE_SAMPLE_RATE (the documented
@@ -750,6 +761,9 @@ async def _synthesize_and_send_in_order(
         ),
         device_id=device_id,
     )
+    # Noted when playback ends: its echo can reach the microphone until a
+    # moment after (voice mode ignores it).
+    note_robot_speech(tts_text)
 
     logger.info(
         "say(): engine=%s speaker=%s frames=%d duration_ms=%d",

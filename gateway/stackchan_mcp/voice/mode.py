@@ -65,6 +65,9 @@ DEFAULT_ACK_PHRASES: tuple[str, ...] = ("うん！", "えっとね")
 #: How long after the robot spoke its words may come back through the
 #: microphone (PC-speaker latency + recogniser end-of-speech wait).
 OWN_VOICE_WINDOW_S = 6.0
+#: Share of a phrase the robot said that an utterance must cover to count
+#: as its echo (recognisers split long echoes at pauses).
+OWN_VOICE_MIN_SHARE = 0.4
 
 
 def _speech_key(text: str) -> str:
@@ -77,13 +80,27 @@ def _speech_key(text: str) -> str:
 
 
 def _is_own_voice(text: str) -> bool:
-    """Is ``text`` (part of) something the robot said a moment ago?"""
+    """Did the microphone just hear the robot itself?
+
+    Only when speech also plays on a PC speaker: the robot's own speaker is
+    not heard back (its microphone is off while it talks). The utterance
+    must be a large part of something the robot said a moment ago, so a
+    short answer such as "紅茶" to "コーヒーと紅茶どっちがいい？" counts
+    as the user's.
+    """
+    from ..tts.local_speaker import tts_output
     from ..tts.orchestrator import recent_robot_speech
 
+    if tts_output() == "device":
+        return False
     heard = _speech_key(text)
     if not heard:
         return False
-    return any(heard in _speech_key(said) for said in recent_robot_speech(OWN_VOICE_WINDOW_S))
+    for said in recent_robot_speech(OWN_VOICE_WINDOW_S):
+        key = _speech_key(said)
+        if key and heard in key and len(heard) >= OWN_VOICE_MIN_SHARE * len(key):
+            return True
+    return False
 
 
 def _env_float(name: str, default: float) -> float:
@@ -213,7 +230,7 @@ class VoiceMode:
         self._speech_ended_at: float | None = None
         self._last_command_at: float | None = None
         # Quick acknowledgements ("うん！"), synthesised once at start.
-        self._ack_clips: list[bytes] = []
+        self._ack_clips: list[tuple[str, bytes]] = []
         self._ack_next = 0
         self._ack_playing = False
         # True once the robot speaks something other than an acknowledgement.
@@ -402,10 +419,10 @@ class VoiceMode:
     async def _prepare_ack_clips(self) -> None:
         from ..tts.orchestrator import synthesize_pcm
 
-        clips: list[bytes] = []
+        clips: list[tuple[str, bytes]] = []
         for phrase in self._config.ack_phrases:
             try:
-                clips.append(await synthesize_pcm(phrase))
+                clips.append((phrase, await synthesize_pcm(phrase)))
             except Exception as exc:  # acknowledgements are optional
                 logger.warning("voice mode: could not prepare acknowledgement %r: %s", phrase, exc)
         self._ack_clips = clips
@@ -415,13 +432,10 @@ class VoiceMode:
         """Answer at once ("うん！") while the real reply is being made."""
         if not self._ack_clips or not self._device_connected() or self._speaking():
             return
-        index = self._ack_next % len(self._ack_clips)
-        clip = self._ack_clips[index]
+        phrase, clip = self._ack_clips[self._ack_next % len(self._ack_clips)]
         self._ack_next += 1
         from ..tts.orchestrator import note_robot_speech, send_pcm_audio
 
-        if index < len(self._config.ack_phrases):
-            note_robot_speech(self._config.ack_phrases[index])
         self._ack_playing = True
         try:
             await send_pcm_audio(self._gateway, clip, source_label="voice-ack")
@@ -429,6 +443,7 @@ class VoiceMode:
             logger.debug("voice mode acknowledgement failed: %s", exc)
         finally:
             self._ack_playing = False
+            note_robot_speech(phrase)
 
     def _rearm_due(self, now: float) -> bool:
         """Should the watchdog start device listening again at ``now``?"""
