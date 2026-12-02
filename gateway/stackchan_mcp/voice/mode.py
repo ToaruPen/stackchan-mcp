@@ -151,8 +151,9 @@ def _match_clauses(heard: str, clauses: list[str], *, pieces_skipped: bool) -> t
 
     A match at the front of ``clauses`` may be short (the next piece of the
     echo). A short match further on counts only when ``pieces_skipped``
-    (an utterance was dropped since the call, e.g. during the
-    acknowledgement, so the echo moved on unseen); otherwise it must be at
+    (the echo moved on unseen since the call: an utterance dropped while
+    the robot spoke or by the general own-voice check, or an earlier match
+    that skipped clauses); otherwise it must be at
     least ``OWN_VOICE_MIN_CHARS`` long, so naming a choice the robot listed
     ("コーヒー、紅茶、どっちがすき？" -> "紅茶") stays the user's. Text alone
     cannot always tell: naming the first choice, or any choice after a
@@ -309,7 +310,7 @@ class VoiceMode:
         # words that followed it, and until when they may come back.
         self._echo_tails: list[list[str]] = []
         self._echo_tails_until = 0.0
-        self._dropped_since_call = False
+        self._echo_skipped_since_call = False
         self._restart_backoff_s = 1.0
         # status
         self._capture_state = "stopped"
@@ -500,7 +501,7 @@ class VoiceMode:
         remaining: list[list[str]] = []
         skipped = True
         for tail in self._echo_tails:
-            match = _match_clauses(heard, tail, pieces_skipped=self._dropped_since_call)
+            match = _match_clauses(heard, tail, pieces_skipped=self._echo_skipped_since_call)
             if match is not None:
                 remaining.append(tail[match[0]:])
                 skipped = skipped and match[1]
@@ -651,7 +652,7 @@ class VoiceMode:
         self._last_utterance = text
         if self._speaking():
             self._dropped_while_speaking += 1
-            self._dropped_since_call = True
+            self._echo_skipped_since_call = True
             logger.debug("voice mode dropped utterance while speaking: %s", text)
             self._recent.append({"at": time.time(), "text": text, "decision": "dropped_while_speaking"})
             return Decision("ignore")
@@ -666,7 +667,7 @@ class VoiceMode:
             self._dropped_echo += 1
             if own_voice or tail_match:
                 # The echo moved on past pieces the tail did not see.
-                self._dropped_since_call = True
+                self._echo_skipped_since_call = True
             logger.info("voice mode ignored its own voice: %s", text)
             self._recent.append({"at": time.time(), "text": text, "decision": "own_voice"})
             return Decision("ignore")
@@ -685,7 +686,7 @@ class VoiceMode:
         logger.info("voice mode heard (%s): %s", decision.kind, text)
         if decision.kind == "wake":
             self._echo_tails = _name_echo_tails(text)
-            self._dropped_since_call = False
+            self._echo_skipped_since_call = False
             self._echo_tails_until = now + self._wake.follow_up_s
         else:
             self._echo_tails = []

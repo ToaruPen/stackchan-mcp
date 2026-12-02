@@ -502,3 +502,33 @@ async def test_tracked_echo_piece_does_not_swallow_a_later_short_answer(monkeypa
     await asyncio.sleep(0)
     assert sent == ["こうちゃ"]
 
+
+@pytest.mark.asyncio
+async def test_long_skip_ahead_match_loosens_later_short_matches(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, sent = make_mode(monkeypatch)
+    note_robot_speech("スタックちゃん、あさ、きょうはいいてんきだね、げんき？")
+    assert (await mode.handle_utterance("スタックちゃん")).kind == "wake"
+    # "あさ" was never heard; this 7+ character clause skips past it.
+    assert (await mode.handle_utterance("きょうはいいてんきだね")).kind == "ignore"
+    assert (await mode.handle_utterance("げんき")).kind == "ignore"
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_own_voice_catch_loosens_later_short_matches(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, sent = make_mode(monkeypatch)
+    note_robot_speech("スタックちゃん、あさ、げんき？")
+    note_robot_speech("きょうはとってもいいてんきだね")
+    assert (await mode.handle_utterance("スタックちゃん")).kind == "wake"
+    # Caught by the general check (another recent phrase), not the tail.
+    assert (await mode.handle_utterance("きょうはとってもいいてんきだね")).kind == "ignore"
+    assert mode._echo_skipped_since_call is True
+    assert (await mode.handle_utterance("げんき")).kind == "ignore"
+    assert sent == []
+
