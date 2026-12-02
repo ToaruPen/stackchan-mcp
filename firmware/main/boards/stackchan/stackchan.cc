@@ -3493,11 +3493,18 @@ private:
         UpdateListeningIndicatorForState(is_listening);
         if (is_listening && !was_listening) {
             listening_started_ms = now_ms;
-            ESP_LOGI(TAG, "Listening entered at %d ms (timeout in %d ms)",
-                     (int)now_ms, (int)LISTEN_TIMEOUT_MS);
+            if (app.IsListeningContinuous()) {
+                ESP_LOGI(TAG, "Listening entered at %d ms (continuous, no timeout)", (int)now_ms);
+            } else {
+                ESP_LOGI(TAG, "Listening entered at %d ms (timeout in %d ms)",
+                         (int)now_ms, (int)LISTEN_TIMEOUT_MS);
+            }
         }
         was_listening = is_listening;
-        if (is_listening && listening_started_ms != 0 &&
+        // A continuous session (gateway voice mode) is ended by the gateway,
+        // not by this timeout: stopping it here made voice mode restart
+        // listening every ~33 s.
+        if (is_listening && listening_started_ms != 0 && !app.IsListeningContinuous() &&
             (now_ms - listening_started_ms) > LISTEN_TIMEOUT_MS) {
             ESP_LOGI(TAG, "Listening timeout reached (%d ms) -> StopListening",
                      (int)(now_ms - listening_started_ms));

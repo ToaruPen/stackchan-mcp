@@ -45,6 +45,14 @@ if TYPE_CHECKING:
 #: but well below human-perceptible delay.
 TTS_START_TRANSITION_DELAY_S = 0.05
 
+#: Frames sent ahead of real time when speech starts (8 x 60 ms ~= 0.5 s).
+#: Frames are then paced at the playback rate, so the device keeps this
+#: much audio queued. Pacing with no lead left the device ~1 frame ahead:
+#: any Wi-Fi hiccup (or the camera stream competing for the radio and
+#: memory) emptied its queue and the speech stuttered. 8 frames stays
+#: well under the firmware's ~40-packet decode queue.
+TTS_PLAYBACK_LEAD_FRAMES = 8
+
 #: Delay after the ``tts.stop`` notification before reasserting an
 #: emoji-selected face. Firmware handles stop by scheduling the idle /
 #: lip-sync reset on its main task, so this short settle delay lets that
@@ -639,7 +647,9 @@ async def send_pcm_audio(
             if before_first_frame is not None:
                 await before_first_frame()
 
-            next_send_time = loop.time()
+            # Start the schedule in the past so the first frames go out
+            # at once and the device holds a small cushion of audio.
+            next_send_time = loop.time() - TTS_PLAYBACK_LEAD_FRAMES * frame_period_s
             for frame in opus_frames:
                 now = loop.time()
                 if now < next_send_time:
@@ -841,7 +851,11 @@ async def send_pcm_stream(
         # audio. The streaming use cases this helper is designed for
         # (HTTP chunked uploads, real-time TTS synthesis jitter)
         # routinely produce such pauses.
-        next_send_time = max(next_send_time, loop.time()) + frame_period_s
+        # The re-anchor keeps the playback lead: after a pause the
+        # device's queue has drained, so up to TTS_PLAYBACK_LEAD_FRAMES
+        # may go out back to back to rebuild the cushion.
+        lead_s = TTS_PLAYBACK_LEAD_FRAMES * frame_period_s
+        next_send_time = max(next_send_time, loop.time() - lead_s) + frame_period_s
         return True
 
     async with lock_ctx:
@@ -856,7 +870,7 @@ async def send_pcm_stream(
 
         frame_period_s = DEVICE_FRAME_DURATION_MS / 1000.0
         loop = asyncio.get_event_loop()
-        next_send_time = loop.time()
+        next_send_time = loop.time() - TTS_PLAYBACK_LEAD_FRAMES * frame_period_s
 
         try:
             async for chunk in pcm_chunks:

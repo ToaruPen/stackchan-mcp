@@ -501,6 +501,7 @@ class ESP32Connection:
         state: str,
         mode: str = "manual",
         profile: str = "voice",
+        continuous: bool = False,
     ) -> None:
         """Send a listen state notification (``start`` / ``stop``).
 
@@ -522,6 +523,13 @@ class ESP32Connection:
         from the JSON to keep the wire shape compatible with older logs
         and firmware. Beat mode uses ``"raw"`` to bypass the device-side
         speech AFE path.
+
+        ``continuous`` asks the device to keep listening until the gateway
+        sends ``stop``: the stackchan board then skips its 30 s listening
+        timeout and the "now listening" popup cue. Voice mode needs this;
+        without it the device stopped every 30 s, voice mode restarted
+        it, and the microphone heard the cue played on each restart as
+        speech. Sent only when true; older firmware ignores the field.
         """
         if not self._connected:
             raise ConnectionError("ESP32 not connected")
@@ -535,6 +543,8 @@ class ESP32Connection:
             message["mode"] = mode
             if profile != "voice":
                 message["profile"] = profile
+            if continuous:
+                message["continuous"] = True
         await self._ws_send(json.dumps(message))
 
     async def send_avatar_activity(self, state: Literal["thinking", "idle"]) -> None:
@@ -2170,6 +2180,7 @@ class ESP32Manager:
         mode: str = "manual",
         profile: str = "voice",
         device_id: str | None = None,
+        continuous: bool = False,
     ) -> None:
         """Send a listen state notification to put the device into /
         out of listening mode (Issue #91).
@@ -2180,7 +2191,10 @@ class ESP32Manager:
         default-connection behaviour.
         """
         connection = self._target_connection(device_id)
-        await connection.send_listen_state(state, mode=mode, profile=profile)
+        if continuous:
+            await connection.send_listen_state(state, mode=mode, profile=profile, continuous=True)
+        else:
+            await connection.send_listen_state(state, mode=mode, profile=profile)
 
     def get_status(self) -> dict[str, Any]:
         """Get current connection status for the default device.

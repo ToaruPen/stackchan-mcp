@@ -73,6 +73,29 @@ async def test_name_only_shows_surprise_then_follow_up(monkeypatch: pytest.Monke
     assert faces == ["surprised", "thinking"]
 
 
+@pytest.mark.asyncio
+async def test_called_face_relaxes_when_no_request_follows(monkeypatch: pytest.MonkeyPatch) -> None:
+    mode, _ = make_mode(monkeypatch)
+    mode._active = True
+    mode._wake.follow_up_s = 0.01
+    assert (await mode.handle_utterance("スタックチャン")).kind == "wake"
+    await asyncio.sleep(0.05)
+    faces = [args["face"] for name, args in mode._gateway.esp32.tool_calls if name == "self.display.set_avatar"]
+    assert faces == ["surprised", "idle"]
+
+
+@pytest.mark.asyncio
+async def test_called_face_stays_for_the_follow_up_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    mode, _ = make_mode(monkeypatch)
+    mode._active = True
+    mode._wake.follow_up_s = 0.05
+    await mode.handle_utterance("スタックチャン")
+    await mode.handle_utterance("歌って")
+    await asyncio.sleep(0.1)
+    faces = [args["face"] for name, args in mode._gateway.esp32.tool_calls if name == "self.display.set_avatar"]
+    assert faces == ["surprised", "thinking"]
+
+
 def test_unknown_engine_is_rejected() -> None:
     with pytest.raises(ValueError, match="not available"):
         VoiceMode(FakeGateway(), VoiceModeConfig(engine="no-such-engine"))

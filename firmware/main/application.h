@@ -104,7 +104,15 @@ public:
      * Start listening (event-based, thread-safe)
      * Sends MAIN_EVENT_START_LISTENING to be handled in Run()
      */
-    void StartListening(ListeningProfile profile = kListeningProfileVoice);
+    void StartListening(ListeningProfile profile = kListeningProfileVoice, bool continuous = false);
+
+    /**
+     * True while the current listening session was started by the server
+     * with ``"continuous": true`` (gateway voice mode). Such a session runs
+     * until the server sends stop: boards skip their idle listening timeout
+     * and no popup cue is played when it starts.
+     */
+    bool IsListeningContinuous() const { return listening_continuous_.load(std::memory_order_acquire); }
 
     /**
      * Stop listening (event-based, thread-safe)
@@ -164,6 +172,8 @@ private:
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     std::atomic<ListeningProfile> pending_listening_profile_{kListeningProfileVoice};
     std::atomic<uint32_t> pending_listening_generation_{0};
+    std::atomic<bool> pending_listening_continuous_{false};
+    std::atomic<bool> listening_continuous_{false};
     std::atomic<uint32_t> listening_request_generation_{0};
     ListeningProfile listening_profile_ = kListeningProfileVoice;
     AecMode aec_mode_ = kAecOff;

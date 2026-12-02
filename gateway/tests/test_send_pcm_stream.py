@@ -525,9 +525,13 @@ async def test_stream_re_paces_after_producer_pause(fake_opuslib):
     silently drop audio. Regression test for the post-pause re-anchor
     in ``_push``.
     """
+    from stackchan_mcp.tts.orchestrator import TTS_PLAYBACK_LEAD_FRAMES
+
+    lead = TTS_PLAYBACK_LEAD_FRAMES
     frame_period_s = DEVICE_FRAME_DURATION_MS / 1000.0
-    pre_chunk = b"\x01\x00" * SAMPLES_PER_FRAME            # 1 frame
-    post_chunk = b"\x02\x00" * (SAMPLES_PER_FRAME * 5)     # 5 frames
+    post_frames = lead + 6
+    pre_chunk = b"\x01\x00" * SAMPLES_PER_FRAME                       # 1 frame
+    post_chunk = b"\x02\x00" * (SAMPLES_PER_FRAME * post_frames)     # lead + 6 frames
 
     async def paused_producer() -> AsyncIterator[bytes]:
         yield pre_chunk
@@ -551,22 +555,24 @@ async def test_stream_re_paces_after_producer_pause(fake_opuslib):
 
     result = await send_pcm_stream(gateway, paused_producer())
 
-    assert result["frame_count"] == 6
-    assert len(send_times) == 6
+    total = 1 + post_frames
+    assert result["frame_count"] == total
+    assert len(send_times) == total
 
-    # Frame 0 fires at start; frame 1 (the first post-pause frame)
-    # fires immediately when the producer resumes — those gaps are
-    # not what we're guarding here. The pacing assertion is on the
-    # *post-pause batch*: each consecutive pair within frames 1..5
-    # (i.e. intervals at i=2..5) must be paced at least one
-    # ``frame_period_s`` apart, otherwise the post-pause burst is
-    # happening.
-    tolerance = 0.005  # 5 ms scheduling jitter allowance
-    for i in range(2, 6):
-        interval = send_times[i] - send_times[i - 1]
-        assert interval >= frame_period_s - tolerance, (
-            f"frame {i} fired only {interval * 1000:.1f} ms after "
-            f"frame {i - 1} (expected >= "
-            f"{(frame_period_s - tolerance) * 1000:.1f} ms); post-pause "
-            "burst detected — pacing not re-anchored to real time"
+    # After the pause the device's queue has drained, so the first
+    # post-pause frames may go out back to back to rebuild the playback
+    # lead (at most ``lead`` + 1 of them, far below the ~40-packet
+    # queue). The frames after that follow the real-time schedule: the
+    # k-th of them goes out no earlier than k frame periods after the
+    # burst. (Checked cumulatively; single intervals jitter with the
+    # OS timer, and a late frame is followed by a slightly early one.)
+    tolerance = 0.02
+    burst_end = lead + 1
+    for i in range(burst_end + 1, total):
+        elapsed = send_times[i] - send_times[burst_end]
+        expected = (i - burst_end) * frame_period_s
+        assert elapsed >= expected - tolerance, (
+            f"frame {i} fired {elapsed * 1000:.1f} ms after the post-pause "
+            f"burst (expected >= {(expected - tolerance) * 1000:.1f} ms); "
+            "the whole post-pause batch is bursting"
         )

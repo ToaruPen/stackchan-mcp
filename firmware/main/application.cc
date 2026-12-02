@@ -676,8 +676,12 @@ void Application::InitializeProtocol() {
                 ESP_LOGW(TAG, "listen message missing state");
             } else if (strcmp(state->valuestring, "start") == 0) {
                 auto profile = ParseListenProfile(root);
-                Schedule([this, profile]() {
-                    StartListening(profile);
+                // ``continuous: true`` (gateway voice mode): keep listening
+                // until the server says stop. No board idle timeout and no
+                // popup cue, which the microphone would hear as speech.
+                bool continuous = cJSON_IsTrue(cJSON_GetObjectItem(root, "continuous"));
+                Schedule([this, profile, continuous]() {
+                    StartListening(profile, continuous);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 InvalidatePendingListeningRequest();
@@ -817,6 +821,7 @@ void Application::ToggleChatState() {
 uint32_t Application::BeginListeningRequest(ListeningProfile profile) {
     uint32_t generation = listening_request_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
     pending_listening_profile_.store(profile, std::memory_order_release);
+    pending_listening_continuous_.store(false, std::memory_order_release);
     pending_listening_generation_.store(generation, std::memory_order_release);
     return generation;
 }
@@ -824,6 +829,7 @@ uint32_t Application::BeginListeningRequest(ListeningProfile profile) {
 void Application::InvalidatePendingListeningRequest() {
     listening_request_generation_.fetch_add(1, std::memory_order_acq_rel);
     pending_listening_profile_.store(kListeningProfileVoice, std::memory_order_release);
+    pending_listening_continuous_.store(false, std::memory_order_release);
     pending_listening_generation_.store(0, std::memory_order_release);
 }
 
@@ -832,13 +838,14 @@ bool Application::IsListeningRequestCurrent(uint32_t generation) const {
         listening_request_generation_.load(std::memory_order_acquire) == generation;
 }
 
-void Application::StartListening(ListeningProfile profile) {
+void Application::StartListening(ListeningProfile profile, bool continuous) {
     Board::GetInstance().OnUserActivity();
     // Thin event setter. The popup-on-listening flag is armed inside
     // HandleStartListeningEvent (main task) so all writes to
     // play_popup_on_listening_ converge to the same task that reads
     // and clears it in HandleStateChangedEvent.
     BeginListeningRequest(profile);
+    pending_listening_continuous_.store(continuous, std::memory_order_release);
     xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING);
 }
 
@@ -951,7 +958,13 @@ void Application::HandleStartListeningEvent() {
         // latching the flag for a no-op StartListening so an unrelated
         // future Listening transition doesn't unexpectedly play the
         // popup.
-        play_popup_on_listening_ = true;
+        //
+        // A continuous (gateway voice mode) session skips the cue: the
+        // gateway re-arms listening after every reply, and the cue played
+        // into an always-open microphone is transcribed as speech.
+        bool continuous = pending_listening_continuous_.load(std::memory_order_acquire);
+        listening_continuous_.store(continuous, std::memory_order_release);
+        play_popup_on_listening_ = !continuous;
     }
 
     if (state == kDeviceStateIdle) {
@@ -1101,6 +1114,7 @@ void Application::HandleStateChangedEvent() {
             display->SetStatus(Lang::Strings::STANDBY);
             display->ClearChatMessages();  // Clear messages first
             display->SetEmotion("neutral"); // Then set emotion (wechat mode checks child count)
+            listening_continuous_.store(false, std::memory_order_release);
             audio_service_.EnableRawCapture(false);
             audio_service_.EnableVoiceProcessing(false);
             listening_profile_ = ListeningProfileAfterStop(listening_profile_);

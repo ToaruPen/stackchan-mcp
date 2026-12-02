@@ -255,7 +255,7 @@ class VoiceMode:
             self._decoder = StreamingOpusDecoder()
             self._drain(self._opus_queue)
         start_recording(session_id, owner=self._owner, frame_hook=self._enqueue_opus, buffer_frames=False)
-        await self._gateway.esp32.send_listen_state("start", mode="manual")
+        await self._gateway.esp32.send_listen_state("start", mode="manual", continuous=True)
         self._session_id = session_id
         self._last_listen_start_at = asyncio.get_running_loop().time()
         self._capture_state = "listening"
@@ -397,6 +397,7 @@ class VoiceMode:
             self._wakes += 1
             logger.info("voice mode: called (%s)", text)
             self._spawn(self._set_face("surprised"))
+            self._spawn(self._relax_face_if_no_follow_up(self._commands, self._wakes))
         elif decision.kind == "command":
             self._commands += 1
             self._last_command = decision.text
@@ -427,6 +428,12 @@ class VoiceMode:
         except Exception as exc:
             self._last_error = f"voice hook failed: {exc}"
             logger.warning("voice hook failed: %s", exc)
+
+    async def _relax_face_if_no_follow_up(self, commands_before: int, wakes_before: int) -> None:
+        """Drop the "called" face when nobody follows the name with a request."""
+        await asyncio.sleep(self._wake.follow_up_s)
+        if self._active and self._commands == commands_before and self._wakes == wakes_before:
+            await self._set_face("idle")
 
     async def _set_face(self, face: str) -> None:
         if not self._device_connected():

@@ -66,6 +66,18 @@ documented-only.
   from NVIDIA's wheels; on Windows their DLL directories are added at model
   load). Segments Whisper rates as silence, very unsure or repetitive are
   dropped to suppress invented text on noise.
+- Voice mode starts listening with `continuous: true`, so the device keeps
+  listening until the gateway stops it (needs this release's firmware; older
+  firmware ignores the field). Before, the board stopped listening every
+  30 s, voice mode restarted it, and the "listening" cue played on each
+  restart opened a speech-to-text stream about every 33 s, billed even in an
+  empty room.
+- After the robot's name alone, the surprised face returns to idle when no
+  request follows within the follow-up window.
+- `say` sends the first ~0.5 s of speech (8 frames) ahead of real time and
+  then paces at the playback rate, keeping that cushion on the device.
+  Pacing with no lead let any Wi-Fi delay empty the device's queue, and
+  speech stuttered.
 
 ### Studio
 
@@ -86,6 +98,10 @@ documented-only.
   and retain optional runtime image sets. Drive mouth opening from decoded
   playback PCM energy, with silence gating and interruption handling. Static local image files are no
   longer compiled. Include a headless LVGL framebuffer verification tool.
+- A server `listen` start with `"continuous": true` keeps listening until
+  the server sends stop: the stackchan board skips its 30 s listening
+  timeout and no popup cue is played. Touch and wake-word listening keep
+  the timeout.
 - Keep the automatic-sleep setting and external-power policy consistent:
   enabling automatic sleep on USB still requires the external-power
   auto-off opt-in before the shutdown timer runs.
