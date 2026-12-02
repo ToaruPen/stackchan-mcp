@@ -83,14 +83,17 @@ def _speech_key(text: str) -> str:
     return "".join(ch for ch in norm if ch.isalnum())
 
 
-def _is_own_voice(text: str) -> bool:
+def _is_own_voice(text: str, wake_words: tuple[str, ...] = ()) -> bool:
     """Did the microphone just hear the robot itself?
 
     Only when speech also plays on a PC speaker: the robot's own speaker is
     not heard back (its microphone is off while it talks). The utterance
-    must be a large part of something the robot said a moment ago, so a
-    short answer such as "紅茶" to "コーヒーと紅茶どっちがいい？" counts
-    as the user's.
+    must be part of something the robot said a moment ago and either a
+    large share of it (``OWN_VOICE_MIN_SHARE``) or, for a long phrase,
+    clause-sized (``OWN_VOICE_MIN_CHARS``): echoes of long replies come
+    back split at pauses. A short answer such as "紅茶" to
+    "コーヒーと紅茶どっちがいい？" stays the user's, and so does a bare
+    call of the robot's name, which it often says itself.
     """
     from ..tts.local_speaker import tts_output
     from ..tts.orchestrator import recent_robot_speech
@@ -98,11 +101,16 @@ def _is_own_voice(text: str) -> bool:
     if tts_output() == "device":
         return False
     heard = _speech_key(text)
-    if not heard:
+    if not heard or heard in {_speech_key(word) for word in wake_words}:
         return False
     for said in recent_robot_speech(OWN_VOICE_WINDOW_S):
         key = _speech_key(said)
-        if key and heard in key and len(heard) >= min(OWN_VOICE_MIN_SHARE * len(key), OWN_VOICE_MIN_CHARS):
+        if not key or heard not in key:
+            continue
+        needed = OWN_VOICE_MIN_SHARE * len(key)
+        if len(key) >= 2 * OWN_VOICE_MIN_CHARS:
+            needed = min(needed, OWN_VOICE_MIN_CHARS)
+        if len(heard) >= needed:
             return True
     return False
 
@@ -551,7 +559,7 @@ class VoiceMode:
             logger.debug("voice mode dropped utterance while speaking: %s", text)
             self._recent.append({"at": time.time(), "text": text, "decision": "dropped_while_speaking"})
             return Decision("ignore")
-        if _is_own_voice(text):
+        if _is_own_voice(text, self._config.wake_words):
             # The microphone heard the robot (e.g. from a PC speaker) after
             # it finished; taken as a request it would answer itself.
             self._dropped_echo += 1

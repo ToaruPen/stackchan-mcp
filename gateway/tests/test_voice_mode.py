@@ -362,3 +362,14 @@ async def test_clause_of_a_long_reply_echo_is_ignored(monkeypatch: pytest.Monkey
     assert (await mode.handle_utterance("ブランコにのって")).kind == "ignore"
     assert sent == []
 
+
+@pytest.mark.asyncio
+async def test_bare_call_right_after_a_reply_naming_the_robot_wakes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The robot says its own name; the user's bare call is still a call."""
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, _ = make_mode(monkeypatch)
+    note_robot_speech("スタックちゃん、こんにちは！きょうはいいてんきだね")
+    assert (await mode.handle_utterance("スタックちゃん")).kind == "wake"
+
