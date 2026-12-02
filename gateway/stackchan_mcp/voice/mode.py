@@ -74,7 +74,8 @@ OWN_VOICE_MIN_SHARE = 0.4
 #: ("コウチャ") stay below it.
 OWN_VOICE_MIN_CHARS = 7
 #: Where speech pauses, so where a recogniser splits an echo into pieces.
-_CLAUSE_SPLIT = re.compile(r"[、。，．,.！!？?…\s]+")
+#: Punctuation only: names such as "stack chan" contain a space.
+_CLAUSE_SPLIT = re.compile(r"[、。，．,.！!？?…]+")
 
 
 def _speech_key(text: str) -> str:
@@ -145,8 +146,18 @@ def _name_echo_tails(text: str) -> list[list[str]]:
 
 
 def _match_clauses(heard: str, clauses: list[str]) -> int | None:
-    """Index just past consecutive whole clauses that spell ``heard``, or None."""
+    """Index just past consecutive whole clauses that spell ``heard``, or None.
+
+    A match at the front of ``clauses`` may be short (the next piece of the
+    echo). A match further on (pieces were skipped) must be at least
+    ``OWN_VOICE_MIN_CHARS`` long, so a one-word answer naming a choice the
+    robot listed ("コーヒー、紅茶、どっちがすき？" -> "紅茶") stays the
+    user's. Pieces a recogniser cuts inside a clause (no punctuation) are
+    not matched here; short ones may get through as requests.
+    """
     for i in range(len(clauses)):
+        if i > 0 and len(heard) < OWN_VOICE_MIN_CHARS:
+            break
         joined = ""
         for j in range(i, len(clauses)):
             joined += clauses[j]

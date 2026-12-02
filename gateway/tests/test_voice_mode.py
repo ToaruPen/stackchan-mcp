@@ -447,3 +447,28 @@ async def test_echo_tail_after_a_second_mention_of_the_name(monkeypatch: pytest.
     assert (await mode.handle_utterance("スタックちゃん")).kind == "wake"
     assert (await mode.handle_utterance("ねむい")).kind == "ignore"
 
+
+@pytest.mark.asyncio
+async def test_choice_named_after_an_echoed_name_is_the_users(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, sent = make_mode(monkeypatch)
+    note_robot_speech("スタックちゃんクイズ！コーヒー、こうちゃ、どっちがすき？")
+    assert (await mode.handle_utterance("スタックちゃん")).kind == "wake"
+    assert (await mode.handle_utterance("こうちゃ")).kind == "command"
+    await asyncio.sleep(0)
+    assert sent == ["こうちゃ"]
+
+
+@pytest.mark.asyncio
+async def test_echo_tail_with_a_spaced_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, sent = make_mode(monkeypatch)
+    note_robot_speech("Stack Chan, let's take a walk")
+    assert (await mode.handle_utterance("stack chan")).kind == "wake"
+    assert (await mode.handle_utterance("let's take a walk")).kind == "ignore"
+    assert sent == []
+
