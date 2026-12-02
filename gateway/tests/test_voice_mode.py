@@ -389,3 +389,30 @@ async def test_echoed_name_does_not_turn_the_sentence_tail_into_a_request(monkey
     await asyncio.sleep(0)
     assert sent == ["今日の天気は"]
 
+
+@pytest.mark.asyncio
+async def test_short_answer_after_an_echoed_name_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only words right after the robot's own name count as its echo, not any part of its question."""
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, sent = make_mode(monkeypatch)
+    note_robot_speech("スタックちゃんはコーヒーとこうちゃ、どっちがいい？")
+    assert (await mode.handle_utterance("スタックちゃん")).kind == "wake"
+    assert (await mode.handle_utterance("こうちゃ")).kind == "command"
+    await asyncio.sleep(0)
+    assert sent == ["こうちゃ"]
+
+
+@pytest.mark.asyncio
+async def test_echo_tail_check_ends_with_the_follow_up_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, _ = make_mode(monkeypatch)
+    note_robot_speech("スタックちゃん、こんにちは！")
+    await mode.handle_utterance("スタックちゃん")
+    later = asyncio.get_running_loop().time() + mode._wake.follow_up_s + 1
+    assert mode._is_echo_tail("こんにちは", later) is False
+    assert mode._echo_tails == []
+

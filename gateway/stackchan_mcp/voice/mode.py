@@ -83,7 +83,7 @@ def _speech_key(text: str) -> str:
     return "".join(ch for ch in norm if ch.isalnum())
 
 
-def _is_own_voice(text: str, wake_words: tuple[str, ...] = (), *, strict: bool = False) -> bool:
+def _is_own_voice(text: str, wake_words: tuple[str, ...] = ()) -> bool:
     """Did the microphone just hear the robot itself?
 
     Only when speech also plays on a PC speaker: the robot's own speaker is
@@ -93,8 +93,8 @@ def _is_own_voice(text: str, wake_words: tuple[str, ...] = (), *, strict: bool =
     ``OWN_VOICE_MIN_CHARS`` long: echoes of long replies come back split
     at pauses. A short answer such as "紅茶" to
     "コーヒーと紅茶どっちがいい？" stays the user's, and so does a bare
-    call of the robot's name, which it often says itself. ``strict``:
-    any part of recent robot speech counts (see ``VoiceMode``).
+    call of the robot's name, which it often says itself (see
+    ``_name_echo_tails`` for the rest of such a sentence).
     """
     from ..tts.local_speaker import tts_output
     from ..tts.orchestrator import recent_robot_speech
@@ -106,20 +106,31 @@ def _is_own_voice(text: str, wake_words: tuple[str, ...] = (), *, strict: bool =
         return False
     for said in recent_robot_speech(OWN_VOICE_WINDOW_S):
         key = _speech_key(said)
-        if key and heard in key and (strict or len(heard) >= min(OWN_VOICE_MIN_SHARE * len(key), OWN_VOICE_MIN_CHARS)):
+        if key and heard in key and len(heard) >= min(OWN_VOICE_MIN_SHARE * len(key), OWN_VOICE_MIN_CHARS):
             return True
     return False
 
 
-def _name_echoes_robot(text: str) -> bool:
-    """Is ``text`` (a bare call of the name) also in what the robot just said?"""
+def _name_echo_tails(text: str) -> list[str]:
+    """If the bare call ``text`` is also the robot's own name in what it just
+    said, the words that followed the name there (comparable form).
+
+    Those words may come back next as a separate piece of the same echo;
+    they must not become the request that follows the call.
+    """
     from ..tts.local_speaker import tts_output
     from ..tts.orchestrator import recent_robot_speech
 
     if tts_output() == "device":
-        return False
+        return []
     heard = _speech_key(text)
-    return bool(heard) and any(heard in _speech_key(said) for said in recent_robot_speech(OWN_VOICE_WINDOW_S))
+    tails: list[str] = []
+    for said in recent_robot_speech(OWN_VOICE_WINDOW_S):
+        key = _speech_key(said)
+        at = key.find(heard) if heard else -1
+        if at >= 0 and key[at + len(heard):]:
+            tails.append(key[at + len(heard):])
+    return tails
 
 
 def _env_float(name: str, default: float) -> float:
@@ -255,7 +266,10 @@ class VoiceMode:
         # True once the robot speaks something other than an acknowledgement.
         self._reply_spoken = False
         self._dropped_echo = 0
-        self._name_maybe_echo = False
+        # After a call that may have been the robot saying its own name: the
+        # words that followed it, and until when they may come back.
+        self._echo_tails: list[str] = []
+        self._echo_tails_until = 0.0
         self._restart_backoff_s = 1.0
         # status
         self._capture_state = "stopped"
@@ -424,10 +438,24 @@ class VoiceMode:
                 self._drain_one(self._pcm_queue)
                 self._pcm_queue.put_nowait(pcm)
 
+    def _is_echo_tail(self, text: str, now: float) -> bool:
+        """Is ``text`` the next piece of the robot's own sentence after an
+        echoed call of its name? (Consumed piece by piece.)"""
+        if not self._echo_tails or now > self._echo_tails_until:
+            self._echo_tails = []
+            return False
+        heard = _speech_key(text)
+        for tail in self._echo_tails:
+            if heard and tail.startswith(heard):
+                self._echo_tails = [t[len(heard):] for t in self._echo_tails if t.startswith(heard) and t[len(heard):]]
+                return True
+        return False
+
     def _open_conversation(self, now: float) -> None:
         """The robot just stopped talking: if it was answering a request, let
         the next utterance be a request without the robot's name."""
         reply_spoken, self._reply_spoken = self._reply_spoken, False
+        self._echo_tails = []
         if (
             reply_spoken  # not just the quick acknowledgement
             and self._config.conversation_s > 0
@@ -568,17 +596,14 @@ class VoiceMode:
             self._recent.append({"at": time.time(), "text": text, "decision": "dropped_while_speaking"})
             return Decision("ignore")
         now = asyncio.get_running_loop().time()
-        # After a bare call that may have been the robot saying its own name,
-        # the rest of its sentence must not become the follow-up request.
-        strict = self._name_maybe_echo and self._wake.armed_at(now)
-        if _is_own_voice(text, self._config.wake_words, strict=strict):
+        if _is_own_voice(text, self._config.wake_words) or self._is_echo_tail(text, now):
             # The microphone heard the robot (e.g. from a PC speaker) after
             # it finished; taken as a request it would answer itself.
             self._dropped_echo += 1
             logger.info("voice mode ignored its own voice: %s", text)
             self._recent.append({"at": time.time(), "text": text, "decision": "own_voice"})
             return Decision("ignore")
-        decision = self._wake.on_utterance(text, asyncio.get_running_loop().time())
+        decision = self._wake.on_utterance(text, now)
         entry = {
             "at": time.time(),
             "text": text,
@@ -591,7 +616,11 @@ class VoiceMode:
         if decision.kind != "ignore":
             self._wake_log.append(entry)
         logger.info("voice mode heard (%s): %s", decision.kind, text)
-        self._name_maybe_echo = decision.kind == "wake" and _name_echoes_robot(text)
+        if decision.kind == "wake":
+            self._echo_tails = _name_echo_tails(text)
+            self._echo_tails_until = now + self._wake.follow_up_s
+        else:
+            self._echo_tails = []
         if decision.kind == "wake":
             self._wakes += 1
             logger.info("voice mode: called (%s)", text)
