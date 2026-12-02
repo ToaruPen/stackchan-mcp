@@ -617,9 +617,13 @@ void Application::InitializeProtocol() {
         } else if (strcmp(type->valuestring, "tts") == 0) {
             auto state = cJSON_GetObjectItem(root, "state");
             if (strcmp(state->valuestring, "start") == 0) {
-                Schedule([this, &board]() {
+                // ``muted: true``: the server plays this speech on another
+                // speaker (a PC speaker); the robot only moves its mouth.
+                bool muted = cJSON_IsTrue(cJSON_GetObjectItem(root, "muted"));
+                Schedule([this, &board, muted]() {
                     CancelPendingTtsStop();
                     aborted_ = false;
+                    audio_service_.SetPlaybackMuted(muted);
                     board.OnUserActivity();
                     SetDeviceState(kDeviceStateSpeaking);
                     // Phase 4 audio (Issue #76): drive avatar mouth animation
@@ -1120,6 +1124,7 @@ void Application::HandleStateChangedEvent() {
             display->ClearChatMessages();  // Clear messages first
             display->SetEmotion("neutral"); // Then set emotion (wechat mode checks child count)
             listening_continuous_.store(false, std::memory_order_release);
+            audio_service_.SetPlaybackMuted(false);  // cues and later speech are audible again
             audio_service_.EnableRawCapture(false);
             audio_service_.EnableVoiceProcessing(false);
             listening_profile_ = ListeningProfileAfterStop(listening_profile_);

@@ -34,6 +34,7 @@ from .audio_utils import (
 from .base import EngineRegistry, get_registry
 from ..wifi_power_save import acquire_wifi_power_save, release_wifi_power_save
 from .emoji_expression import detect_emoji_face, strip_emoji_for_plain_tts
+from .local_speaker import SpeakerPlayback, speaker_delay_s, speaker_name, tts_output
 
 if TYPE_CHECKING:
     from ..gateway import Gateway
@@ -53,6 +54,34 @@ TTS_START_TRANSITION_DELAY_S = 0.05
 #: memory) emptied its queue and the speech stuttered. 8 frames stays
 #: well under the firmware's ~40-packet decode queue.
 TTS_PLAYBACK_LEAD_FRAMES = 8
+
+
+@asynccontextmanager
+async def _pc_speaker(pcm: bytes, sample_rate: int) -> AsyncIterator[SpeakerPlayback | None]:
+    """Play the speech on the PC speaker when STACKCHAN_TTS_OUTPUT asks for it.
+
+    Yields the playback once it has started and the speaker's latency
+    (``STACKCHAN_TTS_SPEAKER_DELAY_MS``) has passed, so the device's
+    lip-synced mouth starts with the sound. Yields None for ``device``
+    output, or when the speaker cannot be opened (the device then speaks
+    aloud as usual). On exit waits for the sound to finish, then closes.
+    """
+    if tts_output() == "device":
+        yield None
+        return
+    playback = SpeakerPlayback(pcm, sample_rate, speaker_name())
+    try:
+        playback.start()
+    except Exception as exc:
+        logger.warning("PC speaker unavailable, speaking on the device instead: %s", exc)
+        yield None
+        return
+    try:
+        await asyncio.sleep(playback.lead_in_s + speaker_delay_s())
+        yield playback
+        await playback.wait()
+    finally:
+        playback.close()
 
 
 _WIFI_SET_POWER_SAVE_TOOL = "self.wifi.set_power_save"
@@ -235,13 +264,18 @@ async def _call_tool_for_device(
 
 
 async def _send_tts_state_for_device(
-    esp32: Any, state: str, device_id: str | None
+    esp32: Any, state: str, device_id: str | None, *, muted: bool = False
 ) -> None:
-    """``esp32.send_tts_state``, routed to ``device_id`` when given."""
+    """``esp32.send_tts_state``, routed to ``device_id`` when given.
+
+    ``muted`` is passed only when true, so callers that predate it keep
+    their exact call shape.
+    """
+    extra: dict[str, Any] = {"muted": True} if muted else {}
     if device_id is None:
-        await esp32.send_tts_state(state)
+        await esp32.send_tts_state(state, **extra)
     else:
-        await esp32.send_tts_state(state, device_id=device_id)
+        await esp32.send_tts_state(state, device_id=device_id, **extra)
 
 
 async def _send_audio_frame_for_device(
@@ -689,6 +723,10 @@ async def send_pcm_audio(
             "BinaryProtocol header wrapping is not yet supported."
         )
 
+    # The PC speaker (STACKCHAN_TTS_OUTPUT=speaker/both) plays the original,
+    # full-rate audio rather than the 16 kHz copy sent to the device.
+    speaker_pcm, speaker_rate = pcm, source_rate
+
     # Resample to the device's rate before Opus encoding. ``encode_opus_frames``
     # expects samples at DEVICE_SAMPLE_RATE; passing a different rate would
     # produce frames that play back too fast / too slow on the device.
@@ -718,9 +756,16 @@ async def send_pcm_audio(
 
     sent = 0
     push_error: ConnectionError | None = None
-    async with _radio_awake_for_speech(gateway.esp32, device_id), lock_ctx:
+    async with (
+        _radio_awake_for_speech(gateway.esp32, device_id),
+        lock_ctx,
+        _pc_speaker(speaker_pcm, speaker_rate) as speaker,
+    ):
+        # With STACKCHAN_TTS_OUTPUT=speaker only the PC speaker is heard;
+        # the device decodes the speech just to move its mouth.
+        muted = speaker is not None and tts_output() == "speaker"
         try:
-            await _send_tts_state_for_device(gateway.esp32, "start", device_id)
+            await _send_tts_state_for_device(gateway.esp32, "start", device_id, muted=muted)
         except ConnectionError as exc:
             raise RuntimeError(
                 f"Device disconnected before TTS start notification: {exc}"

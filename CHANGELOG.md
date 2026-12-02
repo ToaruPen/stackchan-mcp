@@ -86,6 +86,15 @@ documented-only.
   camera stream takes) and restores the previous mode afterwards. In power
   save the radio dozes between beacons, frames arrive in clumps and speech
   stutters; it was smooth only while face follow streamed the camera fast.
+- `say` can play on a speaker attached to the gateway PC, such as a
+  Bluetooth speaker the robot cannot reach itself (its ESP32-S3 has
+  Bluetooth LE only). `STACKCHAN_TTS_OUTPUT=speaker` plays the full-rate
+  audio on the PC and sends the robot the speech muted, so it only moves
+  its mouth; `both` plays on both. `STACKCHAN_TTS_SPEAKER` picks the
+  output by part of its name, `STACKCHAN_TTS_SPEAKER_DELAY_MS` (default
+  200) delays the mouth to match the speaker's latency. If the speaker
+  cannot be opened the robot speaks aloud as before. New extra:
+  `tts-speaker` (miniaudio, already in `tts-irodori` / `tts-elevenlabs`).
 
 ### Studio
 
@@ -110,6 +119,9 @@ documented-only.
   the server sends stop: the stackchan board skips its 30 s listening
   timeout and no popup cue is played. Touch and wake-word listening keep
   the timeout.
+- A server `tts` start with `"muted": true` decodes the speech for lip sync
+  but sends silence to the speaker, for speech the server plays on another
+  speaker. Muting ends when the device returns to idle.
 - Keep the automatic-sleep setting and external-power policy consistent:
   enabling automatic sleep on USB still requires the external-power
   auto-off opt-in before the shutdown timer runs.

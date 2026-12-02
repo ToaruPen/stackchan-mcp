@@ -475,7 +475,7 @@ class ESP32Connection:
             raise ConnectionError("ESP32 not connected")
         await self._ws_send(opus_frame)
 
-    async def send_tts_state(self, state: str) -> None:
+    async def send_tts_state(self, state: str, *, muted: bool = False) -> None:
         """Send a TTS state notification (``start`` / ``stop`` / ...).
 
         The device's :func:`Application::OnIncomingJson` translates
@@ -486,14 +486,21 @@ class ESP32Connection:
         audio frames in start/stop, the device drops them on the floor
         and the speaker stays silent — the TTS tool returns success
         without anything actually playing.
+
+        ``muted`` (start only) asks the device to decode the speech for lip
+        sync but keep its own speaker silent, because the gateway plays the
+        same speech on a PC speaker. Sent only when true; older firmware
+        ignores it and plays aloud.
         """
         if not self._connected:
             raise ConnectionError("ESP32 not connected")
-        message = {
+        message: dict[str, Any] = {
             "session_id": self.session_id,
             "type": "tts",
             "state": state,
         }
+        if muted and state == "start":
+            message["muted"] = True
         await self._ws_send(json.dumps(message))
 
     async def send_listen_state(
@@ -2162,17 +2169,23 @@ class ESP32Manager:
         connection = self._target_connection(device_id)
         await connection.send_audio_frame(opus_frame)
 
-    async def send_tts_state(self, state: str, device_id: str | None = None) -> None:
+    async def send_tts_state(
+        self, state: str, device_id: str | None = None, *, muted: bool = False
+    ) -> None:
         """Send a TTS state notification (``start`` / ``stop`` / ...).
 
         Required around audio frame egress so the device transitions
         into ``kDeviceStateSpeaking`` and back; see
         :meth:`ESP32Connection.send_tts_state` for the full rationale.
         ``device_id`` selects the target; omitted (None) reproduces the
-        exact pre-phase2 default-connection behaviour.
+        exact pre-phase2 default-connection behaviour. ``muted``: see
+        :meth:`ESP32Connection.send_tts_state`.
         """
         connection = self._target_connection(device_id)
-        await connection.send_tts_state(state)
+        if muted:
+            await connection.send_tts_state(state, muted=True)
+        else:
+            await connection.send_tts_state(state)
 
     async def send_listen_state(
         self,

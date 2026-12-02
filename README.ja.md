@@ -679,6 +679,25 @@ export STACKCHAN_TTS_ENGINE=fish-audio
 呼び出しごとの `speaker_name` は `STACKCHAN_FISH_AUDIO_MODEL` を上書き
 するので、gateway を再起動せずに学習済みボイスを切り替えられます。
 
+#### PC のスピーカーで話す（Bluetooth スピーカーなど）
+
+ロボットの ESP32-S3 は Bluetooth LE にしか対応していないため、Bluetooth
+スピーカーへ直接音を送れません。音声はもともと gateway が PC 上で合成して
+いるので、`say` を PC の出力（PC とペアリングした Bluetooth スピーカーなど）
+から鳴らせます。このときロボットには音を消した状態で音声を送り、口だけを
+動かします（このリリースのファームウェアが必要です。古いファームウェアでは
+ロボットからも音が出ます）。`tts-speaker` extra を入れてください
+（`tts-irodori` と `tts-elevenlabs` には含まれています）。
+
+| 変数 | 既定値 | 意味 |
+|---|---|---|
+| `STACKCHAN_TTS_OUTPUT` | `device` | `device`（ロボット）、`speaker`（PC のスピーカー。ロボットは口パク）、`both`（両方） |
+| `STACKCHAN_TTS_SPEAKER` | _（システム既定の出力）_ | PC の出力名の一部。大文字小文字は区別しません（例: `PartyBox`） |
+| `STACKCHAN_TTS_SPEAKER_DELAY_MS` | `200` | スピーカーが鳴り始めてからロボットの口を動かすまでの待ち時間。スピーカーの遅れ（Bluetooth はおよそ 100〜300 ms）に合わせます |
+
+スピーカーを開けないとき（未接続・名前が見つからない）は、いつもどおり
+ロボットから声を出し、理由を gateway のログに残します。
+
 ### 5. オプション: STT セットアップ (faster-whisper)
 
 デバイスに聞いてもらうには、`[stt-*]` extras のどれかをインストール

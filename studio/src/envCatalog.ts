@@ -82,6 +82,19 @@ export const ENV_GROUPS: EnvGroup[] = [
       { key: "STACKCHAN_ELEVEN_MODEL", label: "ElevenLabs のモデル" },
       { key: "STACKCHAN_FISH_AUDIO_KEY", label: "Fish Audio のキー", kind: "secret" },
       { key: "STACKCHAN_FISH_AUDIO_MODEL", label: "Fish Audio のモデル" },
+      {
+        key: "STACKCHAN_TTS_OUTPUT",
+        label: "声を出す場所",
+        kind: "select",
+        options: [
+          { value: "", label: "既定（ロボット）" },
+          { value: "device", label: "ロボットのスピーカー" },
+          { value: "speaker", label: "PC のスピーカー（ロボットは口だけ動かす）" },
+          { value: "both", label: "両方" },
+        ],
+      },
+      { key: "STACKCHAN_TTS_SPEAKER", label: "PC スピーカー名の一部", placeholder: "PartyBox（空なら既定の出力）" },
+      { key: "STACKCHAN_TTS_SPEAKER_DELAY_MS", label: "口パクの遅らせ時間（ミリ秒）", kind: "number", placeholder: "200" },
     ],
   },
   {
@@ -167,6 +180,7 @@ export const EXTRAS = [
   { id: "tts-irodori", label: "音声合成: Irodori" },
   { id: "tts-elevenlabs", label: "音声合成: ElevenLabs" },
   { id: "tts-fish-audio", label: "音声合成: Fish Audio" },
+  { id: "tts-speaker", label: "PC のスピーカーで話す（miniaudio）" },
   { id: "stt-faster-whisper", label: "音声認識: faster-whisper（ローカル）" },
   { id: "stt-faster-whisper-cuda", label: "音声認識: faster-whisper（ローカル・GPU）" },
   { id: "stt-openai", label: "音声認識: OpenAI" },

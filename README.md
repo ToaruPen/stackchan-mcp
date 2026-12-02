@@ -770,6 +770,25 @@ A per-call `speaker_name` overrides `STACKCHAN_FISH_AUDIO_MODEL`, so a
 single deployment can switch between trained voices without restarting
 the gateway.
 
+#### Speaking through a PC speaker (Bluetooth speakers and the like)
+
+The robot's ESP32-S3 has Bluetooth LE only, so it cannot stream to a
+Bluetooth speaker itself. The gateway synthesises every utterance on the
+PC anyway, so it can play `say` on any output the PC has, such as a
+Bluetooth speaker paired with the PC. The robot then gets the speech
+muted and only moves its mouth (needs this release's firmware; older
+firmware plays aloud as well). Install the `tts-speaker` extra
+(`tts-irodori` and `tts-elevenlabs` already include it).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `STACKCHAN_TTS_OUTPUT` | `device` | `device` (the robot), `speaker` (the PC speaker; the robot lip-syncs) or `both`. |
+| `STACKCHAN_TTS_SPEAKER` | _(system default output)_ | Part of the PC output's name, case-insensitive (for example `PartyBox`). |
+| `STACKCHAN_TTS_SPEAKER_DELAY_MS` | `200` | How long the robot's mouth waits after the speaker starts, to make up for the speaker's latency (Bluetooth adds roughly 100–300 ms). |
+
+If the speaker cannot be opened (not connected, name not found), the robot
+speaks aloud as usual and the gateway logs why.
+
 ### 5. Optional: STT setup (faster-whisper)
 
 To let the device hear, install one of the `[stt-*]` extras and pair

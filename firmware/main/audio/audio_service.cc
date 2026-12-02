@@ -504,9 +504,14 @@ void AudioService::AudioOutputTask() {
             playback_progress_.Submit(task->pcm.size(), codec_->output_sample_rate(),
                                       esp_timer_get_time() / 1000);
         }
+        const bool muted = playback_muted_.load(std::memory_order_acquire);
         if (callbacks_.on_playback_level) {
+            // Muted playback still moves the mouth: measure the real audio.
             callbacks_.on_playback_level(stackchan::audio::MeasurePlaybackLevel(
-                task->pcm.data(), task->pcm.size(), codec_->output_volume() == 0));
+                task->pcm.data(), task->pcm.size(), !muted && codec_->output_volume() == 0));
+        }
+        if (muted) {
+            std::fill(task->pcm.begin(), task->pcm.end(), 0);
         }
         codec_->OutputData(task->pcm);
 
