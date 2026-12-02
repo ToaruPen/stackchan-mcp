@@ -145,8 +145,9 @@ def _name_echo_tails(text: str) -> list[list[str]]:
     return tails
 
 
-def _match_clauses(heard: str, clauses: list[str], *, pieces_skipped: bool) -> int | None:
-    """Index just past consecutive whole clauses that spell ``heard``, or None.
+def _match_clauses(heard: str, clauses: list[str], *, pieces_skipped: bool) -> tuple[int, bool] | None:
+    """``(index just past the match, whether clauses were skipped)`` for
+    consecutive whole clauses that spell ``heard``, or None.
 
     A match at the front of ``clauses`` may be short (the next piece of the
     echo). A short match further on counts only when ``pieces_skipped``
@@ -165,7 +166,7 @@ def _match_clauses(heard: str, clauses: list[str], *, pieces_skipped: bool) -> i
         for j in range(i, len(clauses)):
             joined += clauses[j]
             if joined == heard:
-                return j + 1
+                return j + 1, i > 0
             if len(joined) >= len(heard):
                 break
     return None
@@ -477,7 +478,7 @@ class VoiceMode:
                 self._drain_one(self._pcm_queue)
                 self._pcm_queue.put_nowait(pcm)
 
-    def _is_echo_tail(self, text: str, now: float) -> bool:
+    def _echo_tail_match(self, text: str, now: float) -> bool | None:
         """Is ``text`` a piece of the robot's own sentence that followed an
         echoed call of its name?
 
@@ -486,22 +487,27 @@ class VoiceMode:
         anywhere in what is left counts and the tail continues after it. A
         word that is only part of a clause (an answer such as "紅茶") is not
         an echo piece.
+
+        Returns None when it is not, else whether clauses were skipped to
+        reach it.
         """
         if not self._echo_tails or now > self._echo_tails_until:
             self._echo_tails = []
-            return False
+            return None
         heard = _speech_key(text)
         if not heard:
-            return False
+            return None
         remaining: list[list[str]] = []
+        skipped = True
         for tail in self._echo_tails:
-            end = _match_clauses(heard, tail, pieces_skipped=self._dropped_since_call)
-            if end is not None:
-                remaining.append(tail[end:])
+            match = _match_clauses(heard, tail, pieces_skipped=self._dropped_since_call)
+            if match is not None:
+                remaining.append(tail[match[0]:])
+                skipped = skipped and match[1]
         if not remaining:
-            return False
+            return None
         self._echo_tails = [t for t in remaining if t]
-        return True
+        return skipped
 
     def _open_conversation(self, now: float) -> None:
         """The robot just stopped talking: if it was answering a request, let
@@ -652,11 +658,15 @@ class VoiceMode:
         now = asyncio.get_running_loop().time()
         # The echo-tail check first: it also moves past pieces the general
         # own-voice check would catch, so later short pieces still match.
-        if self._is_echo_tail(text, now) or _is_own_voice(text, self._config.wake_words):
+        tail_match = self._echo_tail_match(text, now)
+        own_voice = tail_match is None and _is_own_voice(text, self._config.wake_words)
+        if tail_match is not None or own_voice:
             # The microphone heard the robot (e.g. from a PC speaker) after
             # it finished; taken as a request it would answer itself.
             self._dropped_echo += 1
-            self._dropped_since_call = True
+            if own_voice or tail_match:
+                # The echo moved on past pieces the tail did not see.
+                self._dropped_since_call = True
             logger.info("voice mode ignored its own voice: %s", text)
             self._recent.append({"at": time.time(), "text": text, "decision": "own_voice"})
             return Decision("ignore")

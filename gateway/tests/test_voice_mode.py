@@ -413,7 +413,7 @@ async def test_echo_tail_check_ends_with_the_follow_up_window(monkeypatch: pytes
     note_robot_speech("スタックちゃん、こんにちは！")
     await mode.handle_utterance("スタックちゃん")
     later = asyncio.get_running_loop().time() + mode._wake.follow_up_s + 1
-    assert mode._is_echo_tail("こんにちは", later) is False
+    assert mode._echo_tail_match("こんにちは", later) is None
     assert mode._echo_tails == []
 
 
@@ -487,4 +487,18 @@ async def test_short_echo_clause_after_a_piece_dropped_during_the_ack(monkeypatc
         assert (await mode.handle_utterance("こんにちは")).kind == "ignore"
     assert (await mode.handle_utterance("げんき")).kind == "ignore"
     assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_tracked_echo_piece_does_not_swallow_a_later_short_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, sent = make_mode(monkeypatch)
+    note_robot_speech("スタックちゃん、おはよう、コーヒー、こうちゃ、どっちがすき？")
+    assert (await mode.handle_utterance("スタックちゃん")).kind == "wake"
+    assert (await mode.handle_utterance("おはよう")).kind == "ignore"  # the echo, followed
+    assert (await mode.handle_utterance("こうちゃ")).kind == "command"  # the user's answer
+    await asyncio.sleep(0)
+    assert sent == ["こうちゃ"]
 
