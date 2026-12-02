@@ -643,3 +643,35 @@ async def test_stream_sends_the_lead_one_frame_after_the_first(fake_opuslib):
     assert send_times[1] - send_times[0] >= frame_period_s - 0.005
     # The rest of the lead follows straight away.
     assert send_times[3] - send_times[1] < frame_period_s / 2
+
+
+@pytest.mark.asyncio
+async def test_stream_keeps_device_wifi_awake_while_speaking(fake_opuslib):
+    """Speech holds a Wi-Fi power-save lease (radio always on), released after ``tts.stop``."""
+    from stackchan_mcp import wifi_power_save
+
+    wifi_power_save._clear_for_tests()
+    esp32 = _FakeESP32(connected=True)
+
+    class _Connection:
+        async def call_tool(self, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], None]:
+            esp32.events.append(("call_tool", (name, args["mode"])))
+            return {"ok": True, "previous": "max_modem", "current": args["mode"]}, None
+
+    esp32.connection = _Connection()  # type: ignore[attr-defined]
+
+    async def producer() -> AsyncIterator[bytes]:
+        yield b"\x01\x00" * SAMPLES_PER_FRAME
+
+    try:
+        await send_pcm_stream(_FakeGateway(esp32), producer())
+    finally:
+        wifi_power_save._clear_for_tests()
+
+    kinds = [(kind, value) for kind, value in esp32.events if kind != "frame"]
+    assert kinds == [
+        ("call_tool", ("self.wifi.set_power_save", "none")),
+        ("tts_state", "start"),
+        ("tts_state", "stop"),
+        ("call_tool", ("self.wifi.set_power_save", "max_modem")),
+    ]

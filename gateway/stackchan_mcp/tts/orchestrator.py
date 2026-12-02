@@ -21,7 +21,7 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 from .audio_utils import (
@@ -32,6 +32,7 @@ from .audio_utils import (
     resample_pcm16_linear,
 )
 from .base import EngineRegistry, get_registry
+from ..wifi_power_save import acquire_wifi_power_save, release_wifi_power_save
 from .emoji_expression import detect_emoji_face, strip_emoji_for_plain_tts
 
 if TYPE_CHECKING:
@@ -52,6 +53,42 @@ TTS_START_TRANSITION_DELAY_S = 0.05
 #: memory) emptied its queue and the speech stuttered. 8 frames stays
 #: well under the firmware's ~40-packet decode queue.
 TTS_PLAYBACK_LEAD_FRAMES = 8
+
+
+@asynccontextmanager
+async def _radio_awake_for_speech(esp32: Any, device_id: str | None) -> AsyncIterator[None]:
+    """Keep the device's Wi-Fi out of power save while it speaks.
+
+    In power save the radio dozes between beacons and audio frames arrive
+    in clumps, so speech stutters. The camera holds the same kind of lease
+    while it streams fast, which is why speech sounded smooth only while
+    face follow was tracking someone. Best effort: a device or test double
+    without the power-save tool just speaks as before.
+    """
+    if device_id is None:
+        connection = getattr(esp32, "connection", None)
+    else:
+        target = getattr(esp32, "_target_connection", None)
+        try:
+            connection = target(device_id) if callable(target) else None
+        except Exception:
+            connection = None
+    if connection is None or not callable(getattr(connection, "call_tool", None)):
+        yield
+        return
+    try:
+        await acquire_wifi_power_save(connection)
+    except Exception as exc:  # never block speech on it
+        logger.debug("speech wifi power-save lease failed: %s", exc)
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            await release_wifi_power_save(connection)
+        except Exception as exc:
+            logger.debug("speech wifi power-save release failed: %s", exc)
 
 
 def _send_due(next_send_time: float, sent: int, first_sent_at: float | None, frame_period_s: float) -> float:
@@ -651,7 +688,7 @@ async def send_pcm_audio(
 
     sent = 0
     push_error: ConnectionError | None = None
-    async with lock_ctx:
+    async with lock_ctx, _radio_awake_for_speech(gateway.esp32, device_id):
         try:
             await _send_tts_state_for_device(gateway.esp32, "start", device_id)
         except ConnectionError as exc:
@@ -900,7 +937,7 @@ async def send_pcm_stream(
         next_send_time = max(next_send_time, loop.time() - lead_s) + frame_period_s
         return True
 
-    async with lock_ctx:
+    async with lock_ctx, _radio_awake_for_speech(gateway.esp32, None):
         try:
             await gateway.esp32.send_tts_state("start")
         except ConnectionError as exc:

@@ -82,6 +82,10 @@ documented-only.
 - Voice mode waits 1 s after the robot stops talking before it starts
   listening again. A listen start while the device was still playing made
   it abort the reply and drop the end of the sentence.
+- Speech keeps the device's Wi-Fi out of power save (the same lease the
+  camera stream takes) and restores the previous mode afterwards. In power
+  save the radio dozes between beacons, frames arrive in clumps and speech
+  stutters; it was smooth only while face follow streamed the camera fast.
 
 ### Studio
 
