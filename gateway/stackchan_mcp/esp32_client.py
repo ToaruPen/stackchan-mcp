@@ -190,6 +190,10 @@ class ESP32Connection:
         self.session_id = session_id
         self.device_id: str = "unknown"
         self.tools: list[dict[str, Any]] = []
+        #: Set when the device reports it stopped speaking early (touch or
+        #: wake word); cleared by each ``tts`` start. Speech played on a PC
+        #: speaker stops on it, like the device's own speaker does.
+        self.speech_aborted = asyncio.Event()
         self._request_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._connected = True
@@ -499,8 +503,10 @@ class ESP32Connection:
             "type": "tts",
             "state": state,
         }
-        if muted and state == "start":
-            message["muted"] = True
+        if state == "start":
+            self.speech_aborted.clear()
+            if muted:
+                message["muted"] = True
         await self._ws_send(json.dumps(message))
 
     async def send_listen_state(
@@ -1407,6 +1413,10 @@ class ESP32Manager:
 
                 elif msg_type == "stackchan-event":
                     await self._emit_stackchan_event(data)
+
+                elif msg_type == "abort":
+                    # The device cut its speech short (touch, wake word).
+                    connection.speech_aborted.set()
 
                 elif msg_type == "listen":
                     # Device-driven listening start/stop notification

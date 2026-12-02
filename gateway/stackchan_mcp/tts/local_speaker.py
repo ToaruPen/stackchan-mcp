@@ -28,6 +28,7 @@ import asyncio
 import logging
 import os
 import sys
+import time
 from collections.abc import Generator
 from typing import Any, Literal
 
@@ -154,14 +155,15 @@ class SpeakerPlayback:
         feed = _feed(self._samples)
         next(feed)
         self._device.start(feed)
-        self._started_at = asyncio.get_event_loop().time()
+        # Monotonic clock, not the event loop's: start() may run in a thread.
+        self._started_at = time.monotonic()
 
     async def wait(self) -> None:
         """Return once the speech has played out (plus a short tail)."""
         if self._started_at is None:
             return
         end = self._started_at + self.duration_s + _TAIL_MS / 1000.0
-        remaining = end - asyncio.get_event_loop().time()
+        remaining = end - time.monotonic()
         if remaining > 0:
             await asyncio.sleep(remaining)
 

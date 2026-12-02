@@ -84,7 +84,7 @@ export const ENV_GROUPS: EnvGroup[] = [
       { key: "STACKCHAN_FISH_AUDIO_MODEL", label: "Fish Audio のモデル" },
       {
         key: "STACKCHAN_TTS_OUTPUT",
-        label: "声を出す場所",
+        label: "say の声を出す場所",
         kind: "select",
         options: [
           { value: "", label: "既定（ロボット）" },

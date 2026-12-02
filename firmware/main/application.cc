@@ -1170,6 +1170,11 @@ void Application::HandleStateChangedEvent() {
             audio_service_.EnableWakeWordDetection(false);
 #endif
             
+            // Speech cut short (touch, wake word) can go straight from a muted
+            // Speaking to Listening without passing Idle; the decoder reset
+            // above dropped that speech, so the cue below must be audible.
+            audio_service_.SetPlaybackMuted(false);
+
             // Play popup sound after ResetDecoder (in EnableVoiceProcessing) has been called
             if (play_popup_on_listening_) {
                 play_popup_on_listening_ = false;

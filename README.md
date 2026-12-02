@@ -787,7 +787,9 @@ firmware plays aloud as well). Install the `tts-speaker` extra
 | `STACKCHAN_TTS_SPEAKER_DELAY_MS` | `200` | How long the robot's mouth waits after the speaker starts, to make up for the speaker's latency (Bluetooth adds roughly 100–300 ms). |
 
 If the speaker cannot be opened (not connected, name not found), the robot
-speaks aloud as usual and the gateway logs why.
+speaks aloud as usual and the gateway logs why. Touching the robot or its
+wake word cuts the PC speaker short too, as it does the robot's own. This
+applies to `say`; audio pushed to `POST /pcm` still plays on the robot.
 
 ### 5. Optional: STT setup (faster-whisper)
 

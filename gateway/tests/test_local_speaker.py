@@ -134,3 +134,48 @@ def test_feed_plays_the_samples_then_silence() -> None:
     assert list(feed.send(2)) == [1, 2]
     assert list(feed.send(2)) == [3, 0]
     assert list(feed.send(3)) == [0, 0, 0]
+
+
+@pytest.mark.asyncio
+async def test_device_abort_stops_the_pc_speaker(speaker, monkeypatch):
+    """A touch or wake word cuts speech short on the device; the PC speaker stops too."""
+    monkeypatch.setenv(local_speaker.OUTPUT_ENV, "speaker")
+
+    async def long_wait(self: _FakePlayback) -> None:
+        await asyncio.sleep(30)  # the rest of a long sentence
+
+    monkeypatch.setattr(_FakePlayback, "wait", long_wait)
+
+    esp32 = _FakeESP32()
+    aborted = asyncio.Event()
+    esp32.connection = type("Conn", (), {"speech_aborted": aborted})()  # type: ignore[attr-defined]
+
+    async def abort_soon() -> None:
+        await asyncio.sleep(0.05)
+        aborted.set()
+
+    loop = asyncio.get_event_loop()
+    started = loop.time()
+    task = asyncio.create_task(abort_soon())
+    await send_pcm_audio(_FakeGateway(esp32), PCM_48K, source_rate=48000)
+    await task
+    assert loop.time() - started < 5
+    (playback,) = speaker.instances
+    assert playback.closed
+
+
+@pytest.mark.asyncio
+async def test_tts_start_clears_an_earlier_abort():
+    from stackchan_mcp.esp32_client import ESP32Connection
+
+    sent: list[str] = []
+
+    class _WS:
+        async def send(self, message: str) -> None:
+            sent.append(message)
+
+    conn = ESP32Connection(_WS(), session_id="s")  # type: ignore[arg-type]
+    conn.speech_aborted.set()
+    await conn.send_tts_state("start", muted=True)
+    assert not conn.speech_aborted.is_set()
+    assert '"muted": true' in sent[-1]

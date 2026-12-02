@@ -57,7 +57,9 @@ TTS_PLAYBACK_LEAD_FRAMES = 8
 
 
 @asynccontextmanager
-async def _pc_speaker(pcm: bytes, sample_rate: int) -> AsyncIterator[SpeakerPlayback | None]:
+async def _pc_speaker(
+    pcm: bytes, sample_rate: int, esp32: Any, device_id: str | None
+) -> AsyncIterator[SpeakerPlayback | None]:
     """Play the speech on the PC speaker when STACKCHAN_TTS_OUTPUT asks for it.
 
     Yields the playback once it has started and the speaker's latency
@@ -65,23 +67,60 @@ async def _pc_speaker(pcm: bytes, sample_rate: int) -> AsyncIterator[SpeakerPlay
     lip-synced mouth starts with the sound. Yields None for ``device``
     output, or when the speaker cannot be opened (the device then speaks
     aloud as usual). On exit waits for the sound to finish, then closes.
+
+    When the device cuts its speech short (touch, wake word) it reports an
+    abort; the PC speaker stops then too, as the device's own speaker would.
     """
     if tts_output() == "device":
         yield None
         return
     playback = SpeakerPlayback(pcm, sample_rate, speaker_name())
+    opened = False
     try:
-        playback.start()
+        # Opening a Bluetooth output can take a while; keep the loop free.
+        await asyncio.to_thread(playback.start)
+        opened = True
     except Exception as exc:
         logger.warning("PC speaker unavailable, speaking on the device instead: %s", exc)
+    if not opened:
         yield None
         return
+
+    aborted = _speech_aborted_event(esp32, device_id)
+    finished = asyncio.Event()
+
+    async def stop_on_abort() -> None:
+        if aborted is None:
+            return
+        await aborted.wait()
+        logger.info("speech aborted on the device; stopping the PC speaker")
+        playback.close()
+        finished.set()
+
+    watcher = asyncio.create_task(stop_on_abort())
     try:
         await asyncio.sleep(playback.lead_in_s + speaker_delay_s())
         yield playback
-        await playback.wait()
+        if not finished.is_set():
+            wait_task = asyncio.create_task(playback.wait())
+            done_task = asyncio.create_task(finished.wait())
+            await asyncio.wait({wait_task, done_task}, return_when=asyncio.FIRST_COMPLETED)
+            for task in (wait_task, done_task):
+                task.cancel()
     finally:
+        watcher.cancel()
         playback.close()
+
+
+def _speech_aborted_event(esp32: Any, device_id: str | None) -> asyncio.Event | None:
+    """The speaking device's "speech aborted" event, if it has one."""
+    connection_for = getattr(esp32, "connection_for", None)
+    try:
+        connection = connection_for(device_id) if callable(connection_for) else getattr(esp32, "connection", None)
+    except Exception:
+        connection = None
+    event = getattr(connection, "speech_aborted", None)
+    return event if isinstance(event, asyncio.Event) else None
 
 
 _WIFI_SET_POWER_SAVE_TOOL = "self.wifi.set_power_save"
@@ -759,7 +798,7 @@ async def send_pcm_audio(
     async with (
         _radio_awake_for_speech(gateway.esp32, device_id),
         lock_ctx,
-        _pc_speaker(speaker_pcm, speaker_rate) as speaker,
+        _pc_speaker(speaker_pcm, speaker_rate, gateway.esp32, device_id) as speaker,
     ):
         # With STACKCHAN_TTS_OUTPUT=speaker only the PC speaker is heard;
         # the device decodes the speech just to move its mouth.
