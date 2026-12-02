@@ -20,8 +20,10 @@ import asyncio
 import json
 import logging
 import os
+import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 from .audio_utils import (
@@ -32,7 +34,9 @@ from .audio_utils import (
     resample_pcm16_linear,
 )
 from .base import EngineRegistry, get_registry
+from ..wifi_power_save import acquire_wifi_power_save, release_wifi_power_save
 from .emoji_expression import detect_emoji_face, strip_emoji_for_plain_tts
+from .local_speaker import SpeakerPlayback, speaker_delay_s, speaker_name, tts_output
 
 if TYPE_CHECKING:
     from ..gateway import Gateway
@@ -44,6 +48,267 @@ if TYPE_CHECKING:
 #: ``OnIncomingAudio``. 50 ms is well above typical scheduling latency
 #: but well below human-perceptible delay.
 TTS_START_TRANSITION_DELAY_S = 0.05
+
+#: Frames sent ahead of real time when speech starts (8 x 60 ms ~= 0.5 s).
+#: Frames are then paced at the playback rate, so the device keeps this
+#: much audio queued. Pacing with no lead left the device ~1 frame ahead:
+#: any Wi-Fi hiccup (or the camera stream competing for the radio and
+#: memory) emptied its queue and the speech stuttered. 8 frames stays
+#: well under the firmware's ~40-packet decode queue.
+TTS_PLAYBACK_LEAD_FRAMES = 8
+
+
+@asynccontextmanager
+async def _pc_speaker(
+    pcm: bytes, sample_rate: int, esp32: Any, device_id: str | None
+) -> AsyncIterator[SpeakerPlayback | None]:
+    """Play the speech on the PC speaker when STACKCHAN_TTS_OUTPUT asks for it.
+
+    Yields the playback once it has started and the speaker's latency
+    (``STACKCHAN_TTS_SPEAKER_DELAY_MS``) has passed, so the device's
+    lip-synced mouth starts with the sound. Yields None for ``device``
+    output, or when the speaker cannot be opened (the device then speaks
+    aloud as usual). On exit waits for the sound to finish, then closes.
+
+    When the device cuts its speech short (touch, wake word) it reports an
+    abort; the PC speaker stops then too, as the device's own speaker would.
+    """
+    if tts_output() == "device":
+        yield None
+        return
+    playback = SpeakerPlayback(pcm, sample_rate, speaker_name())
+    opened = False
+    try:
+        # Opening a Bluetooth output can take a while; keep the loop free.
+        await asyncio.to_thread(playback.start)
+        opened = True
+    except Exception as exc:
+        logger.warning("PC speaker unavailable, speaking on the device instead: %s", exc)
+    if not opened:
+        yield None
+        return
+
+    aborted = _speech_aborted_event(esp32, device_id)
+    if aborted is not None:
+        # An abort from earlier speech (or a wake word while listening) is
+        # still set; this utterance has not been cut short. The TTS lock is
+        # held, so no other speech can set it for us in between.
+        aborted.clear()
+    finished = asyncio.Event()
+
+    async def stop_on_abort() -> None:
+        if aborted is None:
+            return
+        await aborted.wait()
+        logger.info("speech aborted on the device; stopping the PC speaker")
+        playback.close()
+        finished.set()
+
+    watcher = asyncio.create_task(stop_on_abort())
+    try:
+        await asyncio.sleep(playback.lead_in_s + speaker_delay_s())
+        yield playback
+        if not finished.is_set():
+            wait_task = asyncio.create_task(playback.wait())
+            done_task = asyncio.create_task(finished.wait())
+            await asyncio.wait({wait_task, done_task}, return_when=asyncio.FIRST_COMPLETED)
+            for task in (wait_task, done_task):
+                task.cancel()
+    finally:
+        watcher.cancel()
+        playback.close()
+
+
+def _speech_aborted_event(esp32: Any, device_id: str | None) -> asyncio.Event | None:
+    """The speaking device's "speech aborted" event, if it has one."""
+    connection_for = getattr(esp32, "connection_for", None)
+    try:
+        connection = connection_for(device_id) if callable(connection_for) else getattr(esp32, "connection", None)
+    except Exception:
+        connection = None
+    event = getattr(connection, "speech_aborted", None)
+    return event if isinstance(event, asyncio.Event) else None
+
+
+_WIFI_SET_POWER_SAVE_TOOL = "self.wifi.set_power_save"
+
+
+def _device_has_tool(owner: Any, name: str) -> bool:
+    """Does the device behind ``owner`` list ``name`` in its tools?
+
+    ``owner`` is the manager (default device: its ``connection``) or one
+    device connection.
+    """
+    if not callable(getattr(owner, "call_tool", None)):
+        return False
+    tools = getattr(owner, "tools", None)
+    if tools is None:
+        tools = getattr(getattr(owner, "connection", None), "tools", None)
+    return isinstance(tools, list) and any(
+        isinstance(tool, dict) and tool.get("name") == name for tool in tools
+    )
+
+
+def _speech_lease_owner(esp32: Any, device_id: str | None) -> Any:
+    """The object to take the speech Wi-Fi lease on.
+
+    Leases are refcounted per object. The camera stream, face follow and
+    the head lane all lease on the ``ESP32Manager`` for the default device,
+    so speech to the default device must use that same key: separate keys
+    for one radio would each restore their own saved mode over the other's.
+    Another device has no other holders, so its own connection is used.
+    """
+    if device_id is None or device_id == getattr(esp32, "default_device_id", None):
+        return esp32
+    connection_for = getattr(esp32, "connection_for", None)
+    try:
+        return connection_for(device_id) if callable(connection_for) else None
+    except Exception:
+        return None
+
+
+@asynccontextmanager
+async def _radio_awake_for_speech(esp32: Any, device_id: str | None) -> AsyncIterator[None]:
+    """Keep the speaking device's Wi-Fi out of power save while it speaks.
+
+    In power save the radio dozes between beacons and audio frames arrive
+    in clumps, so speech stutters. The camera holds the same kind of lease
+    while it streams fast, which is why speech sounded smooth only while
+    face follow was tracking someone. Best effort: a device or test double
+    without the power-save tool just speaks as before.
+    """
+    owner = _speech_lease_owner(esp32, device_id)
+    if owner is None or not _device_has_tool(owner, _WIFI_SET_POWER_SAVE_TOOL):
+        yield  # older firmware (or a test double): nothing to lease
+        return
+    try:
+        await acquire_wifi_power_save(owner)
+    except Exception as exc:  # never block speech on it
+        logger.debug("speech wifi power-save lease failed: %s", exc)
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            await release_wifi_power_save(owner)
+        except Exception as exc:
+            logger.debug("speech wifi power-save release failed: %s", exc)
+
+
+#: What the robot said recently (monotonic time, text). Voice mode uses it to
+#: ignore its own voice when the microphone hears it, e.g. from a PC speaker.
+_robot_speech: deque[tuple[float, str]] = deque(maxlen=16)
+
+
+def note_robot_speech(text: str) -> None:
+    _robot_speech.append((time.monotonic(), text))
+
+
+def recent_robot_speech(within_s: float) -> list[str]:
+    cutoff = time.monotonic() - within_s
+    return [text for at, text in _robot_speech if at >= cutoff]
+
+
+class _SpeechQueue:
+    """Tickets that make say() calls on one device speak in arrival order."""
+
+    def __init__(self) -> None:
+        self.next_ticket = 0
+        self.serving = 0
+        self.finished: set[int] = set()
+        self.cond = asyncio.Condition()
+
+    def take(self) -> int:
+        ticket = self.next_ticket
+        self.next_ticket += 1
+        return ticket
+
+    async def wait_turn(self, ticket: int) -> None:
+        async with self.cond:
+            await self.cond.wait_for(lambda: self.serving == ticket)
+
+    async def finish(self, ticket: int) -> None:
+        """Mark ``ticket`` done (spoken, failed or cancelled) and let the next one go."""
+        async with self.cond:
+            self.finished.add(ticket)
+            while self.serving in self.finished:
+                self.finished.discard(self.serving)
+                self.serving += 1
+            self.cond.notify_all()
+
+
+#: Keyed by (event loop, device id): asyncio primitives belong to one loop.
+_speech_queues: dict[tuple[int, str | None], _SpeechQueue] = {}
+
+
+def _speech_queue(device_id: str | None, esp32: Any = None) -> _SpeechQueue:
+    # No device_id means the default device: share its queue.
+    if device_id is None:
+        default = getattr(esp32, "default_device_id", None)
+        device_id = default if isinstance(default, str) else None
+    key = (id(asyncio.get_running_loop()), device_id)
+    queue = _speech_queues.get(key)
+    if queue is None:
+        queue = _speech_queues[key] = _SpeechQueue()
+    return queue
+
+
+async def synthesize_pcm(
+    text: str,
+    *,
+    voice: str | None = None,
+    registry: EngineRegistry | None = None,
+) -> bytes:
+    """Synthesise ``text`` to device-rate PCM without speaking it.
+
+    For audio that is played later or repeatedly (voice mode's quick
+    acknowledgements). Emoji are stripped for engines without emoji-style
+    support, as in :func:`synthesize_and_send`.
+    """
+    name = voice or _resolve_default_engine()
+    engine = (registry if registry is not None else get_registry()).get(name)
+    if engine is None:
+        raise NotImplementedError(f"TTS engine '{name}' is not registered")
+    tts_text = text if getattr(engine, "supports_emoji_style", False) else strip_emoji_for_plain_tts(text)
+    if not tts_text.strip():
+        raise ValueError("nothing to synthesise")
+    pcm = await engine.synthesize(tts_text)
+    if not pcm:
+        raise RuntimeError(f"Engine '{name}' produced no PCM data")
+    return pcm
+
+
+def _send_due(next_send_time: float, sent: int, first_sent_at: float | None, frame_period_s: float) -> float:
+    """When the next frame may go out.
+
+    Normally ``next_send_time``, which runs up to ``TTS_PLAYBACK_LEAD_FRAMES``
+    ahead of playback. The second frame still waits one frame period after
+    the first: the device accepts audio only once it has entered Speaking,
+    a state change scheduled on its main task after ``tts.start``. The lead
+    goes out after that, so a slow switch loses at most the first frame, as
+    before the lead, instead of the first half second.
+    """
+    if sent == 1 and first_sent_at is not None:
+        return max(next_send_time, first_sent_at + frame_period_s)
+    return next_send_time
+
+
+async def _wait_out_playback_lead(next_send_time: float, frame_period_s: float) -> None:
+    """Return when the device has about one frame of the lead left to play.
+
+    The lead means the last frame is sent ~0.5 s before the device stops
+    playing. ``tts.stop``, releasing the TTS lock and the face re-send
+    after speech all assumed speech ends when the last frame is sent:
+    voice mode re-arms listening once the lock is free, and a listen start
+    while the device still plays aborts the rest of the sentence. Waiting
+    here keeps the old end-of-speech timing (about one frame of audio left
+    on the device).
+    """
+    loop = asyncio.get_event_loop()
+    remaining = next_send_time + (TTS_PLAYBACK_LEAD_FRAMES - 1) * frame_period_s - loop.time()
+    if remaining > 0:
+        await asyncio.sleep(remaining)
 
 #: Delay after the ``tts.stop`` notification before reasserting an
 #: emoji-selected face. Firmware handles stop by scheduling the idle /
@@ -128,13 +393,18 @@ async def _call_tool_for_device(
 
 
 async def _send_tts_state_for_device(
-    esp32: Any, state: str, device_id: str | None
+    esp32: Any, state: str, device_id: str | None, *, muted: bool = False
 ) -> None:
-    """``esp32.send_tts_state``, routed to ``device_id`` when given."""
+    """``esp32.send_tts_state``, routed to ``device_id`` when given.
+
+    ``muted`` is passed only when true, so callers that predate it keep
+    their exact call shape.
+    """
+    extra: dict[str, Any] = {"muted": True} if muted else {}
     if device_id is None:
-        await esp32.send_tts_state(state)
+        await esp32.send_tts_state(state, **extra)
     else:
-        await esp32.send_tts_state(state, device_id=device_id)
+        await esp32.send_tts_state(state, device_id=device_id, **extra)
 
 
 async def _send_audio_frame_for_device(
@@ -324,11 +594,19 @@ async def synthesize_and_send(
 
     if not tts_text.strip():
         if face is not None:
-            face_dispatched, face_error = await _try_set_avatar_face_with_tts_lock(
-                gateway,
-                face,
-                device_id,
-            )
+            # Keep arrival order: the face must not change ahead of
+            # sentences sent before it.
+            order = _speech_queue(device_id, gateway.esp32)
+            ticket = order.take()
+            try:
+                await order.wait_turn(ticket)
+                face_dispatched, face_error = await _try_set_avatar_face_with_tts_lock(
+                    gateway,
+                    face,
+                    device_id,
+                )
+            finally:
+                await order.finish(ticket)
         logger.info(
             "say(): engine=%s speaker=%s speech skipped: text empty after "
             "emoji strip",
@@ -379,6 +657,43 @@ async def synthesize_and_send(
             "BinaryProtocol header wrapping is not yet supported."
         )
 
+    # Speak in arrival order. Synthesis runs before the TTS lock, so a
+    # second say() can synthesise while the first plays; without a ticket a
+    # short second sentence that finished synthesising first would jump
+    # the queue and be spoken first.
+    order = _speech_queue(device_id, gateway.esp32)
+    ticket = order.take()
+    try:
+        return await _synthesize_and_send_in_order(
+            order, ticket, engine, voice, tts_text, text, face,
+            speaker_id, speaker_name, reference_audio, text_stripped,
+            should_redispatch_face_after_speech, gateway, device_id,
+        )
+    finally:
+        await order.finish(ticket)
+
+
+async def _synthesize_and_send_in_order(
+    order: "_SpeechQueue",
+    ticket: int,
+    engine: Any,
+    voice: str,
+    tts_text: str,
+    text: str,
+    face: str | None,
+    speaker_id: Any,
+    speaker_name: Any,
+    reference_audio: Any,
+    text_stripped: bool,
+    should_redispatch_face_after_speech: bool,
+    gateway: "Gateway",
+    device_id: str | None,
+) -> dict[str, Any]:
+    face_dispatched = False
+    face_error: str | None = None
+    face_redispatched = False
+    face_redispatch_error: str | None = None
+
     # Engine failures (HTTP errors from VOICEVOX, malformed WAV from
     # the synthesiser, etc.) are translated to RuntimeError so the
     # MCP layer's narrow exception filter still produces clean error
@@ -426,6 +741,9 @@ async def synthesize_and_send(
             device_id,
         )
 
+    # Wait until every earlier say() on this device has been spoken.
+    await order.wait_turn(ticket)
+
     # Hand the PCM off to the shared encode-and-push path. Engines that
     # have already resampled to DEVICE_SAMPLE_RATE (the documented
     # TTSEngine contract) need no further conversion here.
@@ -443,6 +761,9 @@ async def synthesize_and_send(
         ),
         device_id=device_id,
     )
+    # Noted when playback ends: its echo can reach the microphone until a
+    # moment after (voice mode ignores it).
+    note_robot_speech(tts_text)
 
     logger.info(
         "say(): engine=%s speaker=%s frames=%d duration_ms=%d",
@@ -582,6 +903,11 @@ async def send_pcm_audio(
             "BinaryProtocol header wrapping is not yet supported."
         )
 
+    # The PC speaker (STACKCHAN_TTS_OUTPUT=speaker/both) plays the audio at
+    # the rate it arrived (engines already resample to 16 kHz; external PCM
+    # may be higher), not the copy resampled for the device.
+    speaker_pcm, speaker_rate = pcm, source_rate
+
     # Resample to the device's rate before Opus encoding. ``encode_opus_frames``
     # expects samples at DEVICE_SAMPLE_RATE; passing a different rate would
     # produce frames that play back too fast / too slow on the device.
@@ -611,9 +937,16 @@ async def send_pcm_audio(
 
     sent = 0
     push_error: ConnectionError | None = None
-    async with lock_ctx:
+    async with (
+        _radio_awake_for_speech(gateway.esp32, device_id),
+        lock_ctx,
+        _pc_speaker(speaker_pcm, speaker_rate, gateway.esp32, device_id) as speaker,
+    ):
+        # With STACKCHAN_TTS_OUTPUT=speaker only the PC speaker is heard;
+        # the device decodes the speech just to move its mouth.
+        muted = speaker is not None and tts_output() == "speaker"
         try:
-            await _send_tts_state_for_device(gateway.esp32, "start", device_id)
+            await _send_tts_state_for_device(gateway.esp32, "start", device_id, muted=muted)
         except ConnectionError as exc:
             raise RuntimeError(
                 f"Device disconnected before TTS start notification: {exc}"
@@ -639,11 +972,17 @@ async def send_pcm_audio(
             if before_first_frame is not None:
                 await before_first_frame()
 
-            next_send_time = loop.time()
+            # Start the schedule in the past so the first frames go out
+            # at once and the device holds a small cushion of audio.
+            next_send_time = loop.time() - TTS_PLAYBACK_LEAD_FRAMES * frame_period_s
+            first_sent_at: float | None = None
             for frame in opus_frames:
                 now = loop.time()
-                if now < next_send_time:
-                    await asyncio.sleep(next_send_time - now)
+                due = _send_due(next_send_time, sent, first_sent_at, frame_period_s)
+                if now < due:
+                    await asyncio.sleep(due - now)
+                if first_sent_at is None:
+                    first_sent_at = loop.time()
                 try:
                     await _send_audio_frame_for_device(gateway.esp32, frame, device_id)
                 except ConnectionError as exc:
@@ -656,6 +995,8 @@ async def send_pcm_audio(
                     break
                 sent += 1
                 next_send_time += frame_period_s
+            if push_error is None:
+                await _wait_out_playback_lead(next_send_time, frame_period_s)
             playback_complete = push_error is None
         finally:
             try:
@@ -810,6 +1151,7 @@ async def send_pcm_stream(
     lock_ctx = tts_lock if tts_lock is not None else nullcontext()
 
     sent = 0
+    first_sent_at: float | None = None
     push_error: ConnectionError | None = None
     # ``buffer`` accumulates source-rate PCM bytes. Chunks may be odd-byte
     # (HTTP chunked uploads can split a 16-bit sample across two transport
@@ -819,10 +1161,13 @@ async def send_pcm_stream(
 
     async def _push(opus_frame: bytes) -> bool:
         """Pace, send, advance counters. Returns False on disconnect."""
-        nonlocal sent, push_error, next_send_time
+        nonlocal sent, push_error, next_send_time, first_sent_at
         now = loop.time()
-        if now < next_send_time:
-            await asyncio.sleep(next_send_time - now)
+        due = _send_due(next_send_time, sent, first_sent_at, frame_period_s)
+        if now < due:
+            await asyncio.sleep(due - now)
+        if first_sent_at is None:
+            first_sent_at = loop.time()
         try:
             await gateway.esp32.send_audio_frame(opus_frame)
         except ConnectionError as exc:
@@ -841,10 +1186,14 @@ async def send_pcm_stream(
         # audio. The streaming use cases this helper is designed for
         # (HTTP chunked uploads, real-time TTS synthesis jitter)
         # routinely produce such pauses.
-        next_send_time = max(next_send_time, loop.time()) + frame_period_s
+        # The re-anchor keeps the playback lead: after a pause the
+        # device's queue has drained, so up to TTS_PLAYBACK_LEAD_FRAMES
+        # may go out back to back to rebuild the cushion.
+        lead_s = TTS_PLAYBACK_LEAD_FRAMES * frame_period_s
+        next_send_time = max(next_send_time, loop.time() - lead_s) + frame_period_s
         return True
 
-    async with lock_ctx:
+    async with _radio_awake_for_speech(gateway.esp32, None), lock_ctx:
         try:
             await gateway.esp32.send_tts_state("start")
         except ConnectionError as exc:
@@ -856,7 +1205,7 @@ async def send_pcm_stream(
 
         frame_period_s = DEVICE_FRAME_DURATION_MS / 1000.0
         loop = asyncio.get_event_loop()
-        next_send_time = loop.time()
+        next_send_time = loop.time() - TTS_PLAYBACK_LEAD_FRAMES * frame_period_s
 
         try:
             async for chunk in pcm_chunks:
@@ -954,6 +1303,8 @@ async def send_pcm_stream(
                             f"Opus encoding failed: {exc}"
                         ) from exc
                     await _push(opus_frame)
+            if push_error is None:
+                await _wait_out_playback_lead(next_send_time, frame_period_s)
         finally:
             try:
                 await gateway.esp32.send_tts_state("stop")

@@ -617,9 +617,13 @@ void Application::InitializeProtocol() {
         } else if (strcmp(type->valuestring, "tts") == 0) {
             auto state = cJSON_GetObjectItem(root, "state");
             if (strcmp(state->valuestring, "start") == 0) {
-                Schedule([this, &board]() {
+                // ``muted: true``: the server plays this speech on another
+                // speaker (a PC speaker); the robot only moves its mouth.
+                bool muted = cJSON_IsTrue(cJSON_GetObjectItem(root, "muted"));
+                Schedule([this, &board, muted]() {
                     CancelPendingTtsStop();
                     aborted_ = false;
+                    audio_service_.SetPlaybackMuted(muted);
                     board.OnUserActivity();
                     SetDeviceState(kDeviceStateSpeaking);
                     // Phase 4 audio (Issue #76): drive avatar mouth animation
@@ -676,8 +680,12 @@ void Application::InitializeProtocol() {
                 ESP_LOGW(TAG, "listen message missing state");
             } else if (strcmp(state->valuestring, "start") == 0) {
                 auto profile = ParseListenProfile(root);
-                Schedule([this, profile]() {
-                    StartListening(profile);
+                // ``continuous: true`` (gateway voice mode): keep listening
+                // until the server says stop. No board idle timeout and no
+                // popup cue, which the microphone would hear as speech.
+                bool continuous = cJSON_IsTrue(cJSON_GetObjectItem(root, "continuous"));
+                Schedule([this, profile, continuous]() {
+                    StartListening(profile, continuous);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 InvalidatePendingListeningRequest();
@@ -814,9 +822,10 @@ void Application::ToggleChatState() {
     xEventGroupSetBits(event_group_, MAIN_EVENT_TOGGLE_CHAT);
 }
 
-uint32_t Application::BeginListeningRequest(ListeningProfile profile) {
+uint32_t Application::BeginListeningRequest(ListeningProfile profile, bool continuous) {
     uint32_t generation = listening_request_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
     pending_listening_profile_.store(profile, std::memory_order_release);
+    pending_listening_continuous_.store(continuous, std::memory_order_release);
     pending_listening_generation_.store(generation, std::memory_order_release);
     return generation;
 }
@@ -824,6 +833,7 @@ uint32_t Application::BeginListeningRequest(ListeningProfile profile) {
 void Application::InvalidatePendingListeningRequest() {
     listening_request_generation_.fetch_add(1, std::memory_order_acq_rel);
     pending_listening_profile_.store(kListeningProfileVoice, std::memory_order_release);
+    pending_listening_continuous_.store(false, std::memory_order_release);
     pending_listening_generation_.store(0, std::memory_order_release);
 }
 
@@ -832,13 +842,13 @@ bool Application::IsListeningRequestCurrent(uint32_t generation) const {
         listening_request_generation_.load(std::memory_order_acquire) == generation;
 }
 
-void Application::StartListening(ListeningProfile profile) {
+void Application::StartListening(ListeningProfile profile, bool continuous) {
     Board::GetInstance().OnUserActivity();
     // Thin event setter. The popup-on-listening flag is armed inside
     // HandleStartListeningEvent (main task) so all writes to
     // play_popup_on_listening_ converge to the same task that reads
     // and clears it in HandleStateChangedEvent.
-    BeginListeningRequest(profile);
+    BeginListeningRequest(profile, continuous);
     xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING);
 }
 
@@ -951,7 +961,13 @@ void Application::HandleStartListeningEvent() {
         // latching the flag for a no-op StartListening so an unrelated
         // future Listening transition doesn't unexpectedly play the
         // popup.
-        play_popup_on_listening_ = true;
+        //
+        // A continuous (gateway voice mode) session skips the cue: the
+        // gateway re-arms listening after every reply, and the cue played
+        // into an always-open microphone is transcribed as speech.
+        bool continuous = pending_listening_continuous_.load(std::memory_order_acquire);
+        listening_continuous_.store(continuous, std::memory_order_release);
+        play_popup_on_listening_ = !continuous;
     }
 
     if (state == kDeviceStateIdle) {
@@ -967,6 +983,12 @@ void Application::HandleStartListeningEvent() {
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
         SetListeningMode(kListeningModeManualStop);
+    } else if (state == kDeviceStateListening &&
+               pending_listening_continuous_.load(std::memory_order_acquire)) {
+        // Already listening (touch or wake word) when the server asks for a
+        // continuous session: keep this session and drop its idle timeout,
+        // instead of letting the board stop it and the server restart it.
+        listening_continuous_.store(true, std::memory_order_release);
     }
 }
 
@@ -1101,6 +1123,8 @@ void Application::HandleStateChangedEvent() {
             display->SetStatus(Lang::Strings::STANDBY);
             display->ClearChatMessages();  // Clear messages first
             display->SetEmotion("neutral"); // Then set emotion (wechat mode checks child count)
+            listening_continuous_.store(false, std::memory_order_release);
+            audio_service_.SetPlaybackMuted(false);  // cues and later speech are audible again
             audio_service_.EnableRawCapture(false);
             audio_service_.EnableVoiceProcessing(false);
             listening_profile_ = ListeningProfileAfterStop(listening_profile_);
@@ -1146,6 +1170,16 @@ void Application::HandleStateChangedEvent() {
             audio_service_.EnableWakeWordDetection(false);
 #endif
             
+            // Speech cut short (touch, wake word) can go straight from a muted
+            // Speaking to Listening without passing Idle. Drop what is left of
+            // that speech (the decoder is not always reset above) before
+            // unmuting, so the cue below is audible and the rest of the muted
+            // speech is not.
+            if (audio_service_.IsPlaybackMuted()) {
+                audio_service_.ResetDecoder();
+                audio_service_.SetPlaybackMuted(false);
+            }
+
             // Play popup sound after ResetDecoder (in EnableVoiceProcessing) has been called
             if (play_popup_on_listening_) {
                 play_popup_on_listening_ = false;

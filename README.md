@@ -25,6 +25,7 @@ This repository is a monorepo.
 |---|---|
 | `firmware/` | Full git subtree of [78/xiaozhi-esp32](https://github.com/78/xiaozhi-esp32). The custom StackChan board lives at `firmware/main/boards/stackchan/`. |
 | `gateway/` | Python MCP gateway. stdio MCP server (LLM side) + WebSocket MCP client (ESP32 side) + HTTP capture server. |
+| `studio/` | StackChan Studio, the Windows / macOS desktop app (Tauri). Starts and stops the gateway, edits its settings and the on-device settings, tests the robot, updates firmware, and hosts a T3 Code development chat. See [`studio/README.md`](studio/README.md). |
 | `docs/` | [`architecture.md`](docs/architecture.md): full component diagram, tool name mapping, photo flow, auth, phase roadmap. [`firmware-sync.md`](docs/firmware-sync.md): upstream xiaozhi-esp32 sync playbook. [`remote-access.md`](docs/remote-access.md): Tailscale Funnel setup for non-LAN use. |
 | `examples/` | Optional, unmaintained examples. [`cloudflare-relay/`](examples/cloudflare-relay/): Cloudflare Workers WebSocket relay for reaching the gateway from outside the local LAN. |
 
@@ -769,6 +770,27 @@ A per-call `speaker_name` overrides `STACKCHAN_FISH_AUDIO_MODEL`, so a
 single deployment can switch between trained voices without restarting
 the gateway.
 
+#### Speaking through a PC speaker (Bluetooth speakers and the like)
+
+The robot's ESP32-S3 has Bluetooth LE only, so it cannot stream to a
+Bluetooth speaker itself. The gateway synthesises every utterance on the
+PC anyway, so it can play `say` on any output the PC has, such as a
+Bluetooth speaker paired with the PC. The robot then gets the speech
+muted and only moves its mouth (needs this release's firmware; older
+firmware plays aloud as well). Install the `tts-speaker` extra
+(`tts-irodori` and `tts-elevenlabs` already include it).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `STACKCHAN_TTS_OUTPUT` | `device` | `device` (the robot), `speaker` (the PC speaker; the robot lip-syncs) or `both`. |
+| `STACKCHAN_TTS_SPEAKER` | _(system default output)_ | Part of the PC output's name, case-insensitive (for example `PartyBox`). |
+| `STACKCHAN_TTS_SPEAKER_DELAY_MS` | `200` | How long the robot's mouth waits after the speaker starts, to make up for the speaker's latency (Bluetooth adds roughly 100–300 ms). |
+
+If the speaker cannot be opened (not connected, name not found), the robot
+speaks aloud as usual and the gateway logs why. Touching the robot or its
+wake word cuts the PC speaker short too, as it does the robot's own. This
+applies to `say`; audio pushed to `POST /pcm` still plays on the robot.
+
 ### 5. Optional: STT setup (faster-whisper)
 
 To let the device hear, install one of the `[stt-*]` extras and pair
@@ -832,6 +854,33 @@ For an explicit face cue before recording, pass `motion="face-only"`, or
 success. The STT framework is engine-agnostic — additional engines
 (Vosk, whisper.cpp, cloud providers) can be added without changing
 the `listen` API.
+
+### Optional: always-on voice mode (wake phrase)
+
+Voice mode keeps the robot's microphone open and streams it to an STT engine. It waits for the robot's name. When someone says "スタックチャン、今日の天気は？", or the name and then a request within 8 seconds, the request is POSTed as JSON to a hook URL. Whatever answers it can reply with `say`, for example a local agent that asks Claude Code. The face shows "surprised" when the name is heard and "thinking" while the request is handled. Speech that finishes while the robot is talking is ignored, so it does not answer itself. Only a name used as a call counts. It must open the utterance (optionally after a filler like はい or ねえ) without a particle after it, or be followed by a pause, so "スタックチャンって知ってる？" is ignored. A name misheard by one sound (スタッフちゃん) is accepted under the same rule. `voice_mode_status` lists recent utterances (`recent`) and every wake (`wake_log`) with the name as heard.
+
+Voice mode is engine-agnostic. It uses the gateway's STT engine registry through one streaming interface (`stackchan_mcp.stt.open_utterance_stream`):
+
+- Engines with native streaming end utterances themselves. `soniox` is the cloud Soniox real-time API with endpoint detection. It needs `SONIOX_API_KEY`, and Soniox bills for the whole time the stream is open.
+- Batch engines (`faster-whisper`, `openai-whisper`) are cut into utterances on silence.
+
+The same Soniox engine also works for `listen(engine="soniox")`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `STACKCHAN_VOICE_MODE` | unset | `on` starts voice mode with the gateway and keeps it running across device reconnects |
+| `STACKCHAN_VOICE_STT_ENGINE` | `soniox` if `SONIOX_API_KEY` is set, else `faster-whisper` | Any registered STT engine |
+| `STACKCHAN_VOICE_STT_MODEL` | engine default | Engine-specific model |
+| `STACKCHAN_VOICE_ALWAYS_STREAM` | unset | By default a streaming engine's connection opens only while someone is talking. This is an energy gate with 0.5 s pre-roll that closes 2 s after speech, so Soniox bills only for talking time. Set `1` to keep the connection open all the time |
+| `STACKCHAN_VOICE_CONVERSATION_S` | `20` | After the robot answers a request, the next utterance within this many seconds is taken as a request without its name. `0` turns it off |
+| `STACKCHAN_VOICE_ACK_PHRASES` | `うん！,えっとね` | Short phrases the robot says at once when called, while the reply is being made (synthesised once at start, so they play without delay). `off` turns them off |
+| `STACKCHAN_VOICE_ENDPOINT_MS` | engine default (Soniox 1000) | How long a pause ends an utterance. Lower answers sooner but may cut a sentence at a pause |
+| `STACKCHAN_VOICE_WAKE_WORDS` | `スタックチャン,スタックちゃん,すたっくちゃん,stackchan,stack chan` | Comma-separated names |
+| `STACKCHAN_VOICE_HOOK_URL` | unset | Receives `{"type": "voice_command", "text", "utterance", "engine", "device_id", "at"}` |
+| `STACKCHAN_VOICE_HOOK_TOKEN` | `STACKCHAN_TOKEN` | Bearer token for the hook |
+| `SONIOX_API_KEY` | unset | Soniox API key; `STACKCHAN_SONIOX_MODEL` picks the model (default `stt-rt-v6`) |
+
+Tools: `voice_mode_start` (optional `engine`, `wake_words`, `restart`), `voice_mode_stop`, `voice_mode_status`. While voice mode holds the microphone, `listen()` and beat mode are refused.
 
 ### 6. Optional: enable event notifications
 

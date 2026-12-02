@@ -83,6 +83,14 @@ tts-elevenlabs = [
     "stackchan-mcp[tts]",
     "miniaudio>=1.59",
 ]
+# Speech on a speaker attached to the gateway PC (STACKCHAN_TTS_OUTPUT=
+# speaker/both), for example a Bluetooth speaker the robot cannot reach
+# itself. miniaudio plays the audio; tts-irodori / tts-elevenlabs already
+# include it.
+tts-speaker = [
+    "stackchan-mcp[tts]",
+    "miniaudio>=1.59",
+]
 # Fish Audio is a hosted HTTP synthesis service. It can return 16-bit mono
 # PCM/WAV at 16 kHz — the device's own rate — so unlike Irodori it needs no
 # decoder and unlike Edge TTS no ffmpeg. This is therefore a no-op alias over
@@ -103,6 +111,16 @@ stt = [
 stt-faster-whisper = [
     "stackchan-mcp[stt]",
     "faster-whisper>=1.0",
+]
+# GPU (CUDA 12) runtime libraries for faster-whisper / CTranslate2: cuBLAS 12
+# and cuDNN 9 from NVIDIA's wheels, so no system CUDA install is needed.
+# Use with STACKCHAN_FASTER_WHISPER_DEVICE=cuda. On Windows the engine adds
+# the wheels' DLL directories at model load.
+stt-faster-whisper-cuda = [
+    "stackchan-mcp[stt-faster-whisper]",
+    # 12.9.3 dropped Windows wheels; stay on the last line that ships them.
+    "nvidia-cublas-cu12>=12,<12.9.3; sys_platform == 'win32' or sys_platform == 'linux'",
+    "nvidia-cudnn-cu12>=9,<10; sys_platform == 'win32' or sys_platform == 'linux'",
 ]
 stt-openai = [
     "stackchan-mcp[stt]",

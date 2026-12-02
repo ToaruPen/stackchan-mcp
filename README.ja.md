@@ -25,6 +25,7 @@
 |---|---|
 | `firmware/` | [78/xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) フォーク全体（git subtree）。StackChan 用カスタムボードは `firmware/main/boards/stackchan/` に配置 |
 | `gateway/` | Python MCP ゲートウェイ。stdio MCP サーバー (LLM側) + WebSocket MCP クライアント (ESP32側) + HTTP capture サーバー |
+| `studio/` | Windows / macOS 向けデスクトップアプリ StackChan Studio (Tauri)。ゲートウェイの起動・停止、ゲートウェイと機体の設定、動作テスト、ファームウェア更新、T3 Code と話す開発チャット。[`studio/README.md`](studio/README.md) 参照 |
 | `docs/` | [`architecture.md`](docs/architecture.md): 全体構成図・ツール名マッピング・写真フロー・認証・Phase ロードマップ。[`firmware-sync.md`](docs/firmware-sync.md): upstream xiaozhi-esp32 同期手順。[`remote-access.md`](docs/remote-access.md): Tailscale Funnel による非LAN接続手順 |
 | `examples/` | オプションの非保守 example 群。[`cloudflare-relay/`](examples/cloudflare-relay/): LAN 外から gateway へ届くための Cloudflare Workers WebSocket リレー |
 
@@ -678,6 +679,27 @@ export STACKCHAN_TTS_ENGINE=fish-audio
 呼び出しごとの `speaker_name` は `STACKCHAN_FISH_AUDIO_MODEL` を上書き
 するので、gateway を再起動せずに学習済みボイスを切り替えられます。
 
+#### PC のスピーカーで話す（Bluetooth スピーカーなど）
+
+ロボットの ESP32-S3 は Bluetooth LE にしか対応していないため、Bluetooth
+スピーカーへ直接音を送れません。音声はもともと gateway が PC 上で合成して
+いるので、`say` を PC の出力（PC とペアリングした Bluetooth スピーカーなど）
+から鳴らせます。このときロボットには音を消した状態で音声を送り、口だけを
+動かします（このリリースのファームウェアが必要です。古いファームウェアでは
+ロボットからも音が出ます）。`tts-speaker` extra を入れてください
+（`tts-irodori` と `tts-elevenlabs` には含まれています）。
+
+| 変数 | 既定値 | 意味 |
+|---|---|---|
+| `STACKCHAN_TTS_OUTPUT` | `device` | `device`（ロボット）、`speaker`（PC のスピーカー。ロボットは口パク）、`both`（両方） |
+| `STACKCHAN_TTS_SPEAKER` | _（システム既定の出力）_ | PC の出力名の一部。大文字小文字は区別しません（例: `PartyBox`） |
+| `STACKCHAN_TTS_SPEAKER_DELAY_MS` | `200` | スピーカーが鳴り始めてからロボットの口を動かすまでの待ち時間。スピーカーの遅れ（Bluetooth はおよそ 100〜300 ms）に合わせます |
+
+スピーカーを開けないとき（未接続・名前が見つからない）は、いつもどおり
+ロボットから声を出し、理由を gateway のログに残します。ロボットに触れたり
+ウェイクワードで話をさえぎったりすると、PC のスピーカーも止まります。
+この設定は `say` が対象で、`POST /pcm` に送った音声はロボットから鳴ります。
+
 ### 5. オプション: STT セットアップ (faster-whisper)
 
 デバイスに聞いてもらうには、`[stt-*]` extras のどれかをインストール
@@ -741,6 +763,38 @@ Face キャッシュにダウンロードされ、以降は再利用されます
 成功時はその姿勢を保持できます。STT フレームワークもエンジン非依存なので、
 Vosk・whisper.cpp・他のクラウドサービス等を `listen` API を変えずに
 後から追加できます。
+
+### オプション: 常時聞き取りの音声モード（呼びかけで反応）
+
+音声モードを有効にすると、ゲートウェイがロボットのマイクを開いたままにし、音声を STT エンジンに流し続けて、ロボットの名前を待ちます。反応するのは次の2通りです。
+
+- 名前と用件を続けて話す（「スタックチャン、今日の天気は？」）。
+- 名前を呼び、8秒以内に用件を話す。
+
+用件は JSON でフック URL に POST されます。受け取った側は `say` で返事ができます（例: Claude Code に尋ねるローカルのエージェント）。名前が聞こえると顔が「surprised」になり、用件を処理している間は「thinking」になります。ロボットがしゃべっている最中に終わった発話は無視するので、自分の声には反応しません。呼びかけとして使われた名前だけに反応します。名前が発話の先頭（「はい」「ねえ」などの前置きのあとでもよい）にあって助詞が続かない場合か、名前の直後に句読点・空白・文末が来る場合です。そのため「スタックチャンって知ってる？」には反応しません。1文字違い（「スタッフちゃん」）も同じ条件で受け付けます。`voice_mode_status` の `recent` に直近の発話が、`wake_log` に反応した発話と聞き取った名前が残ります。
+
+音声モードは特定のエンジンに依存しません。ゲートウェイの STT エンジンを、共通のストリーミング入口（`stackchan_mcp.stt.open_utterance_stream`）を通して使います。
+
+- ストリーミングに対応したエンジンは、話し終わりを自分で判定します。`soniox` は、話し終わりを判定する Soniox のクラウド API を使うエンジンで、`SONIOX_API_KEY` が必要です。Soniox は接続を開いている時間すべてに課金されます。
+- まとめて文字にするエンジン（`faster-whisper`、`openai-whisper`）は、無音で区切ってから文字にします。
+
+同じ Soniox エンジンは `listen(engine="soniox")` でも使えます。
+
+| 変数 | 既定値 | 内容 |
+|---|---|---|
+| `STACKCHAN_VOICE_MODE` | 未設定 | `on` にすると、ゲートウェイの起動と同時に開始します。機体がつなぎ直しても続けます |
+| `STACKCHAN_VOICE_STT_ENGINE` | `SONIOX_API_KEY` があれば `soniox`、なければ `faster-whisper` | 登録されている任意の STT エンジン |
+| `STACKCHAN_VOICE_STT_MODEL` | エンジンの既定 | エンジンごとのモデル |
+| `STACKCHAN_VOICE_ALWAYS_STREAM` | 未設定 | 既定では、ストリーミングに対応したエンジンの接続を、話し声がする間だけ開きます。音量で判定し、話し始めの 0.5 秒前から送り、話し終えて 2 秒で閉じます。Soniox の課金は話している時間だけになります。`1` にすると、常に接続したままにします |
+| `STACKCHAN_VOICE_CONVERSATION_S` | `20` | ロボットが返事をしたあと、この秒数のうちに話した言葉は名前なしでも依頼として扱います。`0` で無効 |
+| `STACKCHAN_VOICE_ACK_PHRASES` | `うん！,えっとね` | 呼ばれた直後、返事を作っている間にすぐ言う短い相づち（開始時に一度だけ合成するので待たずに鳴ります）。`off` で無効 |
+| `STACKCHAN_VOICE_ENDPOINT_MS` | エンジンの既定（Soniox は 1000） | どれだけ黙ったら話し終わりとみなすか。短くすると早く返事しますが、間を置いた文が途中で切れることがあります |
+| `STACKCHAN_VOICE_WAKE_WORDS` | `スタックチャン,スタックちゃん,すたっくちゃん,stackchan,stack chan` | 呼び名（カンマ区切り） |
+| `STACKCHAN_VOICE_HOOK_URL` | 未設定 | `{"type": "voice_command", "text", "utterance", "engine", "device_id", "at"}` を受け取る URL |
+| `STACKCHAN_VOICE_HOOK_TOKEN` | `STACKCHAN_TOKEN` | フックに送る Bearer トークン |
+| `SONIOX_API_KEY` | 未設定 | Soniox の API キー。モデルは `STACKCHAN_SONIOX_MODEL` で選びます（既定は `stt-rt-v6`） |
+
+ツール: `voice_mode_start`（任意で `engine`、`wake_words`、`restart`）、`voice_mode_stop`、`voice_mode_status`。音声モードがマイクを使っている間は、`listen()` と beat mode は断られます。
 
 ### 6. オプション: イベント通知の有効化
 

@@ -525,9 +525,13 @@ async def test_stream_re_paces_after_producer_pause(fake_opuslib):
     silently drop audio. Regression test for the post-pause re-anchor
     in ``_push``.
     """
+    from stackchan_mcp.tts.orchestrator import TTS_PLAYBACK_LEAD_FRAMES
+
+    lead = TTS_PLAYBACK_LEAD_FRAMES
     frame_period_s = DEVICE_FRAME_DURATION_MS / 1000.0
-    pre_chunk = b"\x01\x00" * SAMPLES_PER_FRAME            # 1 frame
-    post_chunk = b"\x02\x00" * (SAMPLES_PER_FRAME * 5)     # 5 frames
+    post_frames = lead + 6
+    pre_chunk = b"\x01\x00" * SAMPLES_PER_FRAME                       # 1 frame
+    post_chunk = b"\x02\x00" * (SAMPLES_PER_FRAME * post_frames)     # lead + 6 frames
 
     async def paused_producer() -> AsyncIterator[bytes]:
         yield pre_chunk
@@ -551,22 +555,189 @@ async def test_stream_re_paces_after_producer_pause(fake_opuslib):
 
     result = await send_pcm_stream(gateway, paused_producer())
 
-    assert result["frame_count"] == 6
-    assert len(send_times) == 6
+    total = 1 + post_frames
+    assert result["frame_count"] == total
+    assert len(send_times) == total
 
-    # Frame 0 fires at start; frame 1 (the first post-pause frame)
-    # fires immediately when the producer resumes — those gaps are
-    # not what we're guarding here. The pacing assertion is on the
-    # *post-pause batch*: each consecutive pair within frames 1..5
-    # (i.e. intervals at i=2..5) must be paced at least one
-    # ``frame_period_s`` apart, otherwise the post-pause burst is
-    # happening.
-    tolerance = 0.005  # 5 ms scheduling jitter allowance
-    for i in range(2, 6):
-        interval = send_times[i] - send_times[i - 1]
-        assert interval >= frame_period_s - tolerance, (
-            f"frame {i} fired only {interval * 1000:.1f} ms after "
-            f"frame {i - 1} (expected >= "
-            f"{(frame_period_s - tolerance) * 1000:.1f} ms); post-pause "
-            "burst detected — pacing not re-anchored to real time"
+    # After the pause the device's queue has drained, so the first
+    # post-pause frames may go out back to back to rebuild the playback
+    # lead (at most ``lead`` + 1 of them, far below the ~40-packet
+    # queue). The frames after that follow the real-time schedule: the
+    # k-th of them goes out no earlier than k frame periods after the
+    # burst. (Checked cumulatively; single intervals jitter with the
+    # OS timer, and a late frame is followed by a slightly early one.)
+    tolerance = 0.02
+    burst_end = lead + 1
+    for i in range(burst_end + 1, total):
+        elapsed = send_times[i] - send_times[burst_end]
+        expected = (i - burst_end) * frame_period_s
+        assert elapsed >= expected - tolerance, (
+            f"frame {i} fired {elapsed * 1000:.1f} ms after the post-pause "
+            f"burst (expected >= {(expected - tolerance) * 1000:.1f} ms); "
+            "the whole post-pause batch is bursting"
         )
+
+
+@pytest.mark.asyncio
+async def test_stream_waits_out_playback_lead_before_stop(fake_opuslib):
+    """``tts.stop`` comes when the device is nearly done playing, not when the last frame is sent.
+
+    Frames go out up to ``TTS_PLAYBACK_LEAD_FRAMES`` ahead of playback.
+    Sending stop (and releasing the TTS lock) right after the last frame
+    would tell voice mode the robot finished ~0.5 s early; its listen
+    restart then aborts the rest of the sentence on the device.
+    """
+    from stackchan_mcp.tts.orchestrator import TTS_PLAYBACK_LEAD_FRAMES
+
+    frame_period_s = DEVICE_FRAME_DURATION_MS / 1000.0
+    n_frames = 4
+    assert n_frames < TTS_PLAYBACK_LEAD_FRAMES  # all frames go out at once
+
+    async def producer() -> AsyncIterator[bytes]:
+        yield b"\x01\x00" * (SAMPLES_PER_FRAME * n_frames)
+
+    esp32 = _FakeESP32(connected=True)
+    gateway = _FakeGateway(esp32)
+    loop = asyncio.get_event_loop()
+    times: dict[str, float] = {}
+
+    async def timed_send(frame: bytes) -> None:
+        times.setdefault("first_frame", loop.time())
+        times["last_frame"] = loop.time()
+
+    async def timed_state(state: str) -> None:
+        times[state] = loop.time()
+
+    esp32.send_audio_frame = timed_send  # type: ignore[assignment]
+    esp32.send_tts_state = timed_state  # type: ignore[assignment]
+
+    await send_pcm_stream(gateway, producer())
+
+    # The device plays the n frames from first_frame on; stop is due about
+    # one frame before the end of playback.
+    expected = (n_frames - 1) * frame_period_s
+    elapsed = times["stop"] - times["first_frame"]
+    assert elapsed == pytest.approx(expected, abs=0.03)
+
+
+@pytest.mark.asyncio
+async def test_stream_sends_the_lead_one_frame_after_the_first(fake_opuslib):
+    """The device takes audio only once in Speaking; the lead waits one frame so a slow switch loses one frame, not 0.5 s."""
+    frame_period_s = DEVICE_FRAME_DURATION_MS / 1000.0
+
+    async def producer() -> AsyncIterator[bytes]:
+        yield b"\x01\x00" * (SAMPLES_PER_FRAME * 4)
+
+    esp32 = _FakeESP32(connected=True)
+    gateway = _FakeGateway(esp32)
+    loop = asyncio.get_event_loop()
+    send_times: list[float] = []
+
+    async def timed_send(frame: bytes) -> None:
+        send_times.append(loop.time())
+
+    esp32.send_audio_frame = timed_send  # type: ignore[assignment]
+
+    await send_pcm_stream(gateway, producer())
+
+    assert send_times[1] - send_times[0] >= frame_period_s - 0.005
+    # The rest of the lead follows straight away.
+    assert send_times[3] - send_times[1] < frame_period_s / 2
+
+
+@pytest.mark.asyncio
+async def test_stream_keeps_device_wifi_awake_while_speaking(fake_opuslib):
+    """Speech holds a Wi-Fi power-save lease (radio always on), released after ``tts.stop``."""
+    from stackchan_mcp import wifi_power_save
+
+    wifi_power_save._clear_for_tests()
+    esp32 = _FakeESP32(connected=True)
+
+    class _Connection:
+        # The device lists the power-save tool, so speech takes a lease.
+        tools = [{"name": "self.wifi.set_power_save"}]
+
+    async def call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], None]:
+        esp32.events.append(("call_tool", (name, args["mode"])))
+        return {"ok": True, "previous": "max_modem", "current": args["mode"]}, None
+
+    # Leases are keyed on the manager (gateway.esp32), like the camera's.
+    esp32.connection = _Connection()  # type: ignore[attr-defined]
+    esp32.call_tool = call_tool  # type: ignore[attr-defined]
+
+    async def producer() -> AsyncIterator[bytes]:
+        yield b"\x01\x00" * SAMPLES_PER_FRAME
+
+    try:
+        await send_pcm_stream(_FakeGateway(esp32), producer())
+    finally:
+        wifi_power_save._clear_for_tests()
+
+    kinds = [(kind, value) for kind, value in esp32.events if kind != "frame"]
+    assert kinds == [
+        ("call_tool", ("self.wifi.set_power_save", "none")),
+        ("tts_state", "start"),
+        ("tts_state", "stop"),
+        ("call_tool", ("self.wifi.set_power_save", "max_modem")),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_skips_wifi_lease_without_the_device_tool(fake_opuslib):
+    """Firmware that does not list ``self.wifi.set_power_save`` gets no extra round-trips."""
+    esp32 = _FakeESP32(connected=True)
+    calls: list[str] = []
+
+    async def call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], None]:
+        calls.append(name)
+        return {}, None
+
+    esp32.connection = type("Conn", (), {"tools": [{"name": "self.audio_speaker.set_volume"}]})()  # type: ignore[attr-defined]
+    esp32.call_tool = call_tool  # type: ignore[attr-defined]
+
+    async def producer() -> AsyncIterator[bytes]:
+        yield b"\x01\x00" * SAMPLES_PER_FRAME
+
+    await send_pcm_stream(_FakeGateway(esp32), producer())
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_speech_lease_targets_the_speaking_device():
+    """The default device shares the manager key; another device leases on its own connection."""
+    from stackchan_mcp import wifi_power_save
+    from stackchan_mcp.tts.orchestrator import _radio_awake_for_speech
+
+    calls: list[tuple[str, str]] = []
+
+    class _Conn:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.tools = [{"name": "self.wifi.set_power_save"}]
+
+        async def call_tool(self, tool: str, args: dict[str, Any]) -> tuple[dict[str, Any], None]:
+            calls.append((self.name, args["mode"]))
+            return {"ok": True, "previous": "min_modem", "current": args["mode"]}, None
+
+    default, other = _Conn("A"), _Conn("B")
+
+    class _Manager:
+        default_device_id = "A"
+        connection = default
+
+        async def call_tool(self, tool: str, args: dict[str, Any]) -> tuple[dict[str, Any], None]:
+            return await default.call_tool(tool, args)
+
+        def connection_for(self, device_id: str | None) -> _Conn | None:
+            return {"A": default, "B": other}.get(device_id or "A")
+
+    wifi_power_save._clear_for_tests()
+    try:
+        async with _radio_awake_for_speech(_Manager(), "B"):
+            assert calls == [("B", "none")]
+        assert calls == [("B", "none"), ("B", "min_modem")]
+        calls.clear()
+        async with _radio_awake_for_speech(_Manager(), "A"):
+            assert calls == [("A", "none")]
+    finally:
+        wifi_power_save._clear_for_tests()

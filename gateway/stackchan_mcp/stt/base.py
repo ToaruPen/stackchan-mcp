@@ -14,7 +14,46 @@ extras are not installed. Mirrors :mod:`stackchan_mcp.tts.base`.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from typing import Any
+
+
+@dataclass(frozen=True)
+class Utterance:
+    """One finished stretch of speech produced by a streaming session."""
+
+    text: str
+    language: str | None = None
+    #: Engine-specific diagnostics (timings, confidence, ...).
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+class StreamingSession(ABC):
+    """A live recognition session fed with PCM as it arrives.
+
+    The caller pushes 16 kHz mono PCM (signed 16-bit LE) with
+    :meth:`send_audio` and reads finished utterances from :meth:`utterances`.
+    Where an utterance ends is the session's decision: engines with server-side
+    endpoint detection report it directly, batch engines are wrapped in
+    :class:`stackchan_mcp.stt.streaming.SegmentingSession`, which splits on
+    silence. Sessions are single-use; :meth:`close` ends them.
+    """
+
+    @abstractmethod
+    async def send_audio(self, pcm: bytes) -> None:
+        """Feed the next chunk of PCM."""
+
+    async def keepalive(self) -> None:
+        """Called periodically while no audio is flowing. Default: no-op."""
+
+    @abstractmethod
+    def utterances(self) -> AsyncIterator[Utterance]:
+        """Yield finished utterances until the session ends or fails."""
+
+    @abstractmethod
+    async def close(self) -> None:
+        """End the session and release its resources."""
 
 
 class STTEngine(ABC):
@@ -28,6 +67,20 @@ class STTEngine(ABC):
     #: Stable identifier used to look this engine up in the registry.
     #: Concrete subclasses must override with a non-empty string.
     name: str = ""
+
+    #: True when :meth:`open_stream` is implemented natively (the engine
+    #: decides utterance boundaries itself). Batch-only engines leave this
+    #: False and are segmented on silence by the generic streaming layer.
+    supports_streaming: bool = False
+
+    async def open_stream(self, **opts: Any) -> StreamingSession:
+        """Open a native streaming session (see :attr:`supports_streaming`).
+
+        Recognised ``opts`` mirror :meth:`transcribe` (``language``,
+        ``model``) plus ``terms``: words to bias recognition towards, such as
+        the robot's name. Engines ignore options they do not understand.
+        """
+        raise NotImplementedError(f"STT engine {self.name!r} has no native streaming mode")
 
     @abstractmethod
     async def transcribe(self, pcm: bytes, **opts: Any) -> dict[str, Any]:

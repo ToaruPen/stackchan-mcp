@@ -967,3 +967,77 @@ async def test_pipeline_disconnect_before_tts_start(fake_encode):
             registry=reg,
         )
     assert esp32.tts_states == ["start"]
+
+
+class _SlowFirstEngine(_PCMEngine):
+    """The first text takes longer to synthesise than the second."""
+
+    def __init__(self) -> None:
+        super().__init__(b"", name="voicevox")
+
+    async def synthesize(self, text: str, **opts: Any) -> bytes:
+        await asyncio.sleep(0.2 if text == "first" else 0.0)
+        # One frame of a recognisable sample value per text.
+        value = 1 if text == "first" else 2
+        return bytes([value, 0]) * (DEVICE_SAMPLE_RATE * DEVICE_FRAME_DURATION_MS // 1000)
+
+
+@pytest.mark.asyncio
+async def test_say_calls_speak_in_arrival_order(monkeypatch):
+    """A later say() that synthesises faster still waits for the earlier one."""
+    import stackchan_mcp.tts.orchestrator as orchestrator
+
+    monkeypatch.setattr(orchestrator, "encode_opus_frames", lambda pcm, **kw: iter([pcm[:2]]))
+    monkeypatch.setattr(orchestrator, "TTS_STOP_FACE_REDISPATCH_SETTLE_DELAY_S", 0)
+    esp32 = _FakeESP32(connected=True)
+    reg = EngineRegistry()
+    reg.register(_SlowFirstEngine())
+
+    first = asyncio.create_task(synthesize_and_send({"text": "first"}, gateway=_FakeGateway(esp32), registry=reg))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(synthesize_and_send({"text": "second"}, gateway=_FakeGateway(esp32), registry=reg))
+    await asyncio.gather(first, second)
+
+    assert esp32.frames == [b"\x01\x00", b"\x02\x00"]
+
+
+@pytest.mark.asyncio
+async def test_failed_say_does_not_block_the_next(monkeypatch):
+    import stackchan_mcp.tts.orchestrator as orchestrator
+
+    class _FailFirst(_PCMEngine):
+        async def synthesize(self, text: str, **opts: Any) -> bytes:
+            if text == "bad":
+                raise RuntimeError("engine down")
+            return b"\x01\x00" * (DEVICE_SAMPLE_RATE * DEVICE_FRAME_DURATION_MS // 1000)
+
+    monkeypatch.setattr(orchestrator, "encode_opus_frames", lambda pcm, **kw: iter([pcm[:2]]))
+    esp32 = _FakeESP32(connected=True)
+    reg = EngineRegistry()
+    reg.register(_FailFirst(b""))
+    with pytest.raises(RuntimeError):
+        await synthesize_and_send({"text": "bad"}, gateway=_FakeGateway(esp32), registry=reg)
+    result = await asyncio.wait_for(
+        synthesize_and_send({"text": "good"}, gateway=_FakeGateway(esp32), registry=reg), timeout=5
+    )
+    assert result["spoke"] is True
+
+
+@pytest.mark.asyncio
+async def test_emoji_only_say_waits_for_earlier_sentences(monkeypatch):
+    """say("😊") after a sentence changes the face only once that sentence is spoken."""
+    import stackchan_mcp.tts.orchestrator as orchestrator
+
+    monkeypatch.setattr(orchestrator, "encode_opus_frames", lambda pcm, **kw: iter([pcm[:2]]))
+    monkeypatch.setattr(orchestrator, "TTS_STOP_FACE_REDISPATCH_SETTLE_DELAY_S", 0)
+    esp32 = _FakeESP32(connected=True)
+    reg = EngineRegistry()
+    reg.register(_SlowFirstEngine())
+
+    first = asyncio.create_task(synthesize_and_send({"text": "first"}, gateway=_FakeGateway(esp32), registry=reg))
+    await asyncio.sleep(0)
+    face = asyncio.create_task(synthesize_and_send({"text": "😊"}, gateway=_FakeGateway(esp32), registry=reg))
+    await asyncio.gather(first, face)
+
+    kinds = [kind for kind, _ in esp32.events if kind in ("frame", "tool")]
+    assert kinds.index("frame") < kinds.index("tool")

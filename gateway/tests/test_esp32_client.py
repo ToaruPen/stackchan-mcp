@@ -2307,6 +2307,19 @@ async def test_connection_send_listen_state_raw_profile_includes_profile():
 
 
 @pytest.mark.asyncio
+async def test_connection_send_listen_state_continuous_flag():
+    """Voice mode asks for a continuous session; the flag is omitted otherwise."""
+    ws = _FakeWebSocket()
+    conn = ESP32Connection(ws, session_id="session-listen")  # type: ignore[arg-type]
+
+    await conn.send_listen_state("start", mode="manual", continuous=True)
+    await conn.send_listen_state("start", mode="manual")
+
+    assert json.loads(ws.sent[0])["continuous"] is True
+    assert "continuous" not in json.loads(ws.sent[1])
+
+
+@pytest.mark.asyncio
 async def test_connection_send_listen_state_stop_omits_mode():
     """listen.stop has no mode field — the wire shape mirrors the firmware.
 
