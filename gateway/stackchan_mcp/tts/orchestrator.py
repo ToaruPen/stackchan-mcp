@@ -54,6 +54,21 @@ TTS_START_TRANSITION_DELAY_S = 0.05
 TTS_PLAYBACK_LEAD_FRAMES = 8
 
 
+def _send_due(next_send_time: float, sent: int, first_sent_at: float | None, frame_period_s: float) -> float:
+    """When the next frame may go out.
+
+    Normally ``next_send_time``, which runs up to ``TTS_PLAYBACK_LEAD_FRAMES``
+    ahead of playback. The second frame still waits one frame period after
+    the first: the device accepts audio only once it has entered Speaking,
+    a state change scheduled on its main task after ``tts.start``. The lead
+    goes out after that, so a slow switch loses at most the first frame, as
+    before the lead, instead of the first half second.
+    """
+    if sent == 1 and first_sent_at is not None:
+        return max(next_send_time, first_sent_at + frame_period_s)
+    return next_send_time
+
+
 async def _wait_out_playback_lead(next_send_time: float, frame_period_s: float) -> None:
     """Return when the device has about one frame of the lead left to play.
 
@@ -667,10 +682,14 @@ async def send_pcm_audio(
             # Start the schedule in the past so the first frames go out
             # at once and the device holds a small cushion of audio.
             next_send_time = loop.time() - TTS_PLAYBACK_LEAD_FRAMES * frame_period_s
+            first_sent_at: float | None = None
             for frame in opus_frames:
                 now = loop.time()
-                if now < next_send_time:
-                    await asyncio.sleep(next_send_time - now)
+                due = _send_due(next_send_time, sent, first_sent_at, frame_period_s)
+                if now < due:
+                    await asyncio.sleep(due - now)
+                if first_sent_at is None:
+                    first_sent_at = loop.time()
                 try:
                     await _send_audio_frame_for_device(gateway.esp32, frame, device_id)
                 except ConnectionError as exc:
@@ -839,6 +858,7 @@ async def send_pcm_stream(
     lock_ctx = tts_lock if tts_lock is not None else nullcontext()
 
     sent = 0
+    first_sent_at: float | None = None
     push_error: ConnectionError | None = None
     # ``buffer`` accumulates source-rate PCM bytes. Chunks may be odd-byte
     # (HTTP chunked uploads can split a 16-bit sample across two transport
@@ -848,10 +868,13 @@ async def send_pcm_stream(
 
     async def _push(opus_frame: bytes) -> bool:
         """Pace, send, advance counters. Returns False on disconnect."""
-        nonlocal sent, push_error, next_send_time
+        nonlocal sent, push_error, next_send_time, first_sent_at
         now = loop.time()
-        if now < next_send_time:
-            await asyncio.sleep(next_send_time - now)
+        due = _send_due(next_send_time, sent, first_sent_at, frame_period_s)
+        if now < due:
+            await asyncio.sleep(due - now)
+        if first_sent_at is None:
+            first_sent_at = loop.time()
         try:
             await gateway.esp32.send_audio_frame(opus_frame)
         except ConnectionError as exc:

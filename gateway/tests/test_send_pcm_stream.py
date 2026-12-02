@@ -618,3 +618,28 @@ async def test_stream_waits_out_playback_lead_before_stop(fake_opuslib):
     expected = (n_frames - 1) * frame_period_s
     elapsed = times["stop"] - times["first_frame"]
     assert elapsed == pytest.approx(expected, abs=0.03)
+
+
+@pytest.mark.asyncio
+async def test_stream_sends_the_lead_one_frame_after_the_first(fake_opuslib):
+    """The device takes audio only once in Speaking; the lead waits one frame so a slow switch loses one frame, not 0.5 s."""
+    frame_period_s = DEVICE_FRAME_DURATION_MS / 1000.0
+
+    async def producer() -> AsyncIterator[bytes]:
+        yield b"\x01\x00" * (SAMPLES_PER_FRAME * 4)
+
+    esp32 = _FakeESP32(connected=True)
+    gateway = _FakeGateway(esp32)
+    loop = asyncio.get_event_loop()
+    send_times: list[float] = []
+
+    async def timed_send(frame: bytes) -> None:
+        send_times.append(loop.time())
+
+    esp32.send_audio_frame = timed_send  # type: ignore[assignment]
+
+    await send_pcm_stream(gateway, producer())
+
+    assert send_times[1] - send_times[0] >= frame_period_s - 0.005
+    # The rest of the lead follows straight away.
+    assert send_times[3] - send_times[1] < frame_period_s / 2

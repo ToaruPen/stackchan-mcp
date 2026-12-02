@@ -151,10 +151,11 @@ async def test_rearm_waits_until_speech_has_finished_playing(monkeypatch: pytest
     mode, _ = make_mode(monkeypatch)
     lock: asyncio.Lock = mode._gateway.esp32.connection.tts_lock
     mode._last_audio_at = 0.0  # mic quiet for a long time: re-arm is otherwise due
+    # Watchdog ticks one second apart, as in the real loop.
     async with lock:
         assert mode._rearm_due(10.0) is False
-    assert mode._rearm_due(10.5) is False  # device may still be playing
-    assert mode._rearm_due(10.0 + voice_mode.SPEECH_END_GRACE_S) is True
+    assert mode._rearm_due(11.0) is False  # first tick after speech: device may still be playing
+    assert mode._rearm_due(11.0 + voice_mode.SPEECH_END_GRACE_S) is True
 
 
 def test_rearm_waits_for_recent_audio_or_listen_start(monkeypatch: pytest.MonkeyPatch) -> None:

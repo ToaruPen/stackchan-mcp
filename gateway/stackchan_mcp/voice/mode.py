@@ -137,7 +137,8 @@ class VoiceMode:
         self._session_id: str | None = None
         self._last_audio_at: float | None = None
         self._last_listen_start_at: float | None = None
-        self._last_speaking_at: float | None = None
+        self._was_speaking = False
+        self._speech_ended_at: float | None = None
         self._restart_backoff_s = 1.0
         # status
         self._capture_state = "stopped"
@@ -304,13 +305,19 @@ class VoiceMode:
     def _rearm_due(self, now: float) -> bool:
         """Should the watchdog start device listening again at ``now``?"""
         if self._speaking():
-            self._last_speaking_at = now
+            self._was_speaking = True
             return False  # the device is talking; re-arm once it is done
-        if self._last_speaking_at is not None and now - self._last_speaking_at < SPEECH_END_GRACE_S:
-            # The TTS lock is released when the last audio is sent, a moment
-            # before the device finishes playing it. A listen start in that
-            # moment makes the device abort its speech and drop the end of
-            # the sentence.
+        if self._was_speaking:
+            # First check since the robot stopped talking. The clock starts
+            # here, not at the last check that saw it talking: the watchdog
+            # only looks once a second, so that time is already >= 1 s old.
+            self._was_speaking = False
+            self._speech_ended_at = now
+            return False
+        if self._speech_ended_at is not None and now - self._speech_ended_at < SPEECH_END_GRACE_S:
+            # The TTS lock is released a moment before the device finishes
+            # playing. A listen start in that moment makes the device abort
+            # its speech and drop the end of the sentence.
             return False
         refs = [t for t in (self._last_audio_at, self._last_listen_start_at) if t is not None]
         return not refs or now - max(refs) >= LISTEN_RESTART_AFTER_S
