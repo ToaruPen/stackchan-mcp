@@ -68,6 +68,10 @@ OWN_VOICE_WINDOW_S = 6.0
 #: Share of a phrase the robot said that an utterance must cover to count
 #: as its echo (recognisers split long echoes at pauses).
 OWN_VOICE_MIN_SHARE = 0.4
+#: ...or be at least this long: a long reply's echo comes back split into
+#: clause-sized pieces, each a small share of the phrase. Short answers
+#: ("コウチャ") stay below it.
+OWN_VOICE_MIN_CHARS = 7
 
 
 def _speech_key(text: str) -> str:
@@ -98,7 +102,7 @@ def _is_own_voice(text: str) -> bool:
         return False
     for said in recent_robot_speech(OWN_VOICE_WINDOW_S):
         key = _speech_key(said)
-        if key and heard in key and len(heard) >= OWN_VOICE_MIN_SHARE * len(key):
+        if key and heard in key and len(heard) >= min(OWN_VOICE_MIN_SHARE * len(key), OWN_VOICE_MIN_CHARS):
             return True
     return False
 
@@ -439,11 +443,11 @@ class VoiceMode:
         self._ack_playing = True
         try:
             await send_pcm_audio(self._gateway, clip, source_label="voice-ack")
+            note_robot_speech(phrase)  # only what was actually played
         except Exception as exc:  # feedback only
             logger.debug("voice mode acknowledgement failed: %s", exc)
         finally:
             self._ack_playing = False
-            note_robot_speech(phrase)
 
     def _rearm_due(self, now: float) -> bool:
         """Should the watchdog start device listening again at ``now``?"""

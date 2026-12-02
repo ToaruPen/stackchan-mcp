@@ -346,3 +346,19 @@ async def test_acknowledgement_records_the_phrase_it_played(monkeypatch: pytest.
     await mode._prepare_ack_clips()
     await mode._play_ack()
     assert orchestrator.recent_robot_speech(5) == ["えっとね"]
+
+
+@pytest.mark.asyncio
+async def test_clause_of_a_long_reply_echo_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Recognisers split a long echo at pauses; each clause is still the robot's voice."""
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    monkeypatch.setenv("STACKCHAN_TTS_OUTPUT", "speaker")
+    mode, sent = make_mode(monkeypatch)
+    mode._wake.arm(asyncio.get_running_loop().time(), 20)
+    note_robot_speech(
+        "😊 スタックちゃん、きょうはこうえんにいって、ブランコにのって、ハトにパンをあげたます。"
+    )
+    assert (await mode.handle_utterance("ブランコにのって")).kind == "ignore"
+    assert sent == []
+
