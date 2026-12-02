@@ -818,10 +818,10 @@ void Application::ToggleChatState() {
     xEventGroupSetBits(event_group_, MAIN_EVENT_TOGGLE_CHAT);
 }
 
-uint32_t Application::BeginListeningRequest(ListeningProfile profile) {
+uint32_t Application::BeginListeningRequest(ListeningProfile profile, bool continuous) {
     uint32_t generation = listening_request_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
     pending_listening_profile_.store(profile, std::memory_order_release);
-    pending_listening_continuous_.store(false, std::memory_order_release);
+    pending_listening_continuous_.store(continuous, std::memory_order_release);
     pending_listening_generation_.store(generation, std::memory_order_release);
     return generation;
 }
@@ -844,8 +844,7 @@ void Application::StartListening(ListeningProfile profile, bool continuous) {
     // HandleStartListeningEvent (main task) so all writes to
     // play_popup_on_listening_ converge to the same task that reads
     // and clears it in HandleStateChangedEvent.
-    BeginListeningRequest(profile);
-    pending_listening_continuous_.store(continuous, std::memory_order_release);
+    BeginListeningRequest(profile, continuous);
     xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING);
 }
 
@@ -980,6 +979,12 @@ void Application::HandleStartListeningEvent() {
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
         SetListeningMode(kListeningModeManualStop);
+    } else if (state == kDeviceStateListening &&
+               pending_listening_continuous_.load(std::memory_order_acquire)) {
+        // Already listening (touch or wake word) when the server asks for a
+        // continuous session: keep this session and drop its idle timeout,
+        // instead of letting the board stop it and the server restart it.
+        listening_continuous_.store(true, std::memory_order_release);
     }
 }
 

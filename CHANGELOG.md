@@ -77,7 +77,11 @@ documented-only.
 - `say` sends the first ~0.5 s of speech (8 frames) ahead of real time and
   then paces at the playback rate, keeping that cushion on the device.
   Pacing with no lead let any Wi-Fi delay empty the device's queue, and
-  speech stuttered.
+  speech stuttered. `tts.stop` (and the TTS lock) still come when the
+  device has about one frame left to play.
+- Voice mode waits 1 s after the robot stops talking before it starts
+  listening again. A listen start while the device was still playing made
+  it abort the reply and drop the end of the sentence.
 
 ### Studio
 

@@ -53,6 +53,23 @@ TTS_START_TRANSITION_DELAY_S = 0.05
 #: well under the firmware's ~40-packet decode queue.
 TTS_PLAYBACK_LEAD_FRAMES = 8
 
+
+async def _wait_out_playback_lead(next_send_time: float, frame_period_s: float) -> None:
+    """Return when the device has about one frame of the lead left to play.
+
+    The lead means the last frame is sent ~0.5 s before the device stops
+    playing. ``tts.stop``, releasing the TTS lock and the face re-send
+    after speech all assumed speech ends when the last frame is sent:
+    voice mode re-arms listening once the lock is free, and a listen start
+    while the device still plays aborts the rest of the sentence. Waiting
+    here keeps the old end-of-speech timing (about one frame of audio left
+    on the device).
+    """
+    loop = asyncio.get_event_loop()
+    remaining = next_send_time + (TTS_PLAYBACK_LEAD_FRAMES - 1) * frame_period_s - loop.time()
+    if remaining > 0:
+        await asyncio.sleep(remaining)
+
 #: Delay after the ``tts.stop`` notification before reasserting an
 #: emoji-selected face. Firmware handles stop by scheduling the idle /
 #: lip-sync reset on its main task, so this short settle delay lets that
@@ -666,6 +683,8 @@ async def send_pcm_audio(
                     break
                 sent += 1
                 next_send_time += frame_period_s
+            if push_error is None:
+                await _wait_out_playback_lead(next_send_time, frame_period_s)
             playback_complete = push_error is None
         finally:
             try:
@@ -968,6 +987,8 @@ async def send_pcm_stream(
                             f"Opus encoding failed: {exc}"
                         ) from exc
                     await _push(opus_frame)
+            if push_error is None:
+                await _wait_out_playback_lead(next_send_time, frame_period_s)
         finally:
             try:
                 await gateway.esp32.send_tts_state("stop")

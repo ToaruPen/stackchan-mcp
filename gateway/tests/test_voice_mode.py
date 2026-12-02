@@ -143,3 +143,23 @@ async def test_wake_log_keeps_wakes_past_room_chatter(monkeypatch: pytest.Monkey
     assert len(status["recent"]) == 20  # chatter pushed the call out of "recent"
     assert [e["text"] for e in status["wake_log"]] == ["スタックチャン、こんにちは"]
     assert status["wake_log"][0]["how"] == "exact"
+
+
+@pytest.mark.asyncio
+async def test_rearm_waits_until_speech_has_finished_playing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No listen start while the robot talks, nor right after: it would cut the reply short."""
+    mode, _ = make_mode(monkeypatch)
+    lock: asyncio.Lock = mode._gateway.esp32.connection.tts_lock
+    mode._last_audio_at = 0.0  # mic quiet for a long time: re-arm is otherwise due
+    async with lock:
+        assert mode._rearm_due(10.0) is False
+    assert mode._rearm_due(10.5) is False  # device may still be playing
+    assert mode._rearm_due(10.0 + voice_mode.SPEECH_END_GRACE_S) is True
+
+
+def test_rearm_waits_for_recent_audio_or_listen_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    mode, _ = make_mode(monkeypatch)
+    assert mode._rearm_due(0.0) is True  # never armed
+    mode._last_audio_at = 5.0
+    assert mode._rearm_due(6.0) is False
+    assert mode._rearm_due(5.0 + voice_mode.LISTEN_RESTART_AFTER_S) is True

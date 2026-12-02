@@ -46,6 +46,9 @@ VOICE_MODE_OWNER_PREFIX = "voice_mode"
 OPUS_QUEUE_MAX_FRAMES = 200
 PCM_QUEUE_MAX_CHUNKS = 400
 LISTEN_RESTART_AFTER_S = 2.5
+#: Wait at least this long after the robot stopped talking before re-arming
+#: listening, so the device can finish playing what it has queued.
+SPEECH_END_GRACE_S = 1.0
 LISTEN_RESTART_MAX_BACKOFF_S = 8.0
 ASR_KEEPALIVE_INTERVAL_S = 5.0
 ASR_RECONNECT_MAX_BACKOFF_S = 30.0
@@ -134,6 +137,7 @@ class VoiceMode:
         self._session_id: str | None = None
         self._last_audio_at: float | None = None
         self._last_listen_start_at: float | None = None
+        self._last_speaking_at: float | None = None
         self._restart_backoff_s = 1.0
         # status
         self._capture_state = "stopped"
@@ -297,15 +301,25 @@ class VoiceMode:
                 self._drain_one(self._pcm_queue)
                 self._pcm_queue.put_nowait(pcm)
 
+    def _rearm_due(self, now: float) -> bool:
+        """Should the watchdog start device listening again at ``now``?"""
+        if self._speaking():
+            self._last_speaking_at = now
+            return False  # the device is talking; re-arm once it is done
+        if self._last_speaking_at is not None and now - self._last_speaking_at < SPEECH_END_GRACE_S:
+            # The TTS lock is released when the last audio is sent, a moment
+            # before the device finishes playing it. A listen start in that
+            # moment makes the device abort its speech and drop the end of
+            # the sentence.
+            return False
+        refs = [t for t in (self._last_audio_at, self._last_listen_start_at) if t is not None]
+        return not refs or now - max(refs) >= LISTEN_RESTART_AFTER_S
+
     async def _listen_watchdog_loop(self) -> None:
         while not self._stop_event.is_set():
             await self._sleep(1.0)
-            loop_now = asyncio.get_running_loop().time()
-            refs = [t for t in (self._last_audio_at, self._last_listen_start_at) if t is not None]
-            if refs and loop_now - max(refs) < LISTEN_RESTART_AFTER_S:
+            if not self._rearm_due(asyncio.get_running_loop().time()):
                 continue
-            if self._speaking():
-                continue  # the device is talking; re-arm once it is done
             try:
                 await self._arm_listen()
             except Exception as exc:

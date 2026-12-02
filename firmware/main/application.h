@@ -203,7 +203,7 @@ private:
     void HandleNetworkDisconnectedEvent();
     void HandleActivationDoneEvent();
     void HandleWakeWordDetectedEvent();
-    uint32_t BeginListeningRequest(ListeningProfile profile);
+    uint32_t BeginListeningRequest(ListeningProfile profile, bool continuous = false);
     void InvalidatePendingListeningRequest();
     bool IsListeningRequestCurrent(uint32_t generation) const;
     void ContinueOpenAudioChannel(ListeningMode mode, uint32_t generation);

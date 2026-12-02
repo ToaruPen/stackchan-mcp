@@ -576,3 +576,45 @@ async def test_stream_re_paces_after_producer_pause(fake_opuslib):
             f"burst (expected >= {(expected - tolerance) * 1000:.1f} ms); "
             "the whole post-pause batch is bursting"
         )
+
+
+@pytest.mark.asyncio
+async def test_stream_waits_out_playback_lead_before_stop(fake_opuslib):
+    """``tts.stop`` comes when the device is nearly done playing, not when the last frame is sent.
+
+    Frames go out up to ``TTS_PLAYBACK_LEAD_FRAMES`` ahead of playback.
+    Sending stop (and releasing the TTS lock) right after the last frame
+    would tell voice mode the robot finished ~0.5 s early; its listen
+    restart then aborts the rest of the sentence on the device.
+    """
+    from stackchan_mcp.tts.orchestrator import TTS_PLAYBACK_LEAD_FRAMES
+
+    frame_period_s = DEVICE_FRAME_DURATION_MS / 1000.0
+    n_frames = 4
+    assert n_frames < TTS_PLAYBACK_LEAD_FRAMES  # all frames go out at once
+
+    async def producer() -> AsyncIterator[bytes]:
+        yield b"\x01\x00" * (SAMPLES_PER_FRAME * n_frames)
+
+    esp32 = _FakeESP32(connected=True)
+    gateway = _FakeGateway(esp32)
+    loop = asyncio.get_event_loop()
+    times: dict[str, float] = {}
+
+    async def timed_send(frame: bytes) -> None:
+        times.setdefault("first_frame", loop.time())
+        times["last_frame"] = loop.time()
+
+    async def timed_state(state: str) -> None:
+        times[state] = loop.time()
+
+    esp32.send_audio_frame = timed_send  # type: ignore[assignment]
+    esp32.send_tts_state = timed_state  # type: ignore[assignment]
+
+    await send_pcm_stream(gateway, producer())
+
+    # The device plays the n frames from first_frame on; stop is due about
+    # one frame before the end of playback.
+    expected = (n_frames - 1) * frame_period_s
+    elapsed = times["stop"] - times["first_frame"]
+    assert elapsed == pytest.approx(expected, abs=0.03)
