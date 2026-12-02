@@ -87,6 +87,11 @@ async def _pc_speaker(
         return
 
     aborted = _speech_aborted_event(esp32, device_id)
+    if aborted is not None:
+        # An abort from earlier speech (or a wake word while listening) is
+        # still set; this utterance has not been cut short. The TTS lock is
+        # held, so no other speech can set it for us in between.
+        aborted.clear()
     finished = asyncio.Event()
 
     async def stop_on_abort() -> None:

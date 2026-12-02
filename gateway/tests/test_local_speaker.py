@@ -179,3 +179,23 @@ async def test_tts_start_clears_an_earlier_abort():
     await conn.send_tts_state("start", muted=True)
     assert not conn.speech_aborted.is_set()
     assert '"muted": true' in sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_leftover_abort_does_not_silence_the_next_say(speaker, monkeypatch):
+    """An abort from earlier speech must not close the next utterance's PC speaker."""
+    monkeypatch.setenv(local_speaker.OUTPUT_ENV, "speaker")
+    monkeypatch.setenv(local_speaker.DELAY_ENV, "30")
+    closed_early: list[bool] = []
+
+    async def record_wait(self: _FakePlayback) -> None:
+        closed_early.append(self.closed)
+
+    monkeypatch.setattr(_FakePlayback, "wait", record_wait)
+    esp32 = _FakeESP32()
+    aborted = asyncio.Event()
+    aborted.set()  # left over from an interrupted sentence
+    esp32.connection = type("Conn", (), {"speech_aborted": aborted})()  # type: ignore[attr-defined]
+
+    await send_pcm_audio(_FakeGateway(esp32), PCM_48K, source_rate=48000)
+    assert closed_early == [False]
