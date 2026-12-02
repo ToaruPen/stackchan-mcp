@@ -55,6 +55,63 @@ ASR_RECONNECT_MAX_BACKOFF_S = 30.0
 RECENT_UTTERANCES = 20
 WAKE_LOG_SIZE = 50
 _SET_AVATAR_TOOL = "self.display.set_avatar"
+DEFAULT_CONVERSATION_S = 20.0
+#: A conversation window opens when the robot stops talking within this many
+#: seconds of a request (so unprompted chatter long after does not open one).
+CONVERSATION_AFTER_COMMAND_S = 90.0
+DEFAULT_ACK_PHRASES: tuple[str, ...] = ("うん！", "えっとね")
+
+
+#: How long after the robot spoke its words may come back through the
+#: microphone (PC-speaker latency + recogniser end-of-speech wait).
+OWN_VOICE_WINDOW_S = 6.0
+
+
+def _speech_key(text: str) -> str:
+    """Comparable form of a phrase: no punctuation, spaces or emoji; one kana script."""
+    from ..tts.emoji_expression import strip_emoji_for_plain_tts
+    from .wake import _to_katakana, normalize
+
+    norm = _to_katakana(normalize(strip_emoji_for_plain_tts(text)))
+    return "".join(ch for ch in norm if ch.isalnum())
+
+
+def _is_own_voice(text: str) -> bool:
+    """Is ``text`` (part of) something the robot said a moment ago?"""
+    from ..tts.orchestrator import recent_robot_speech
+
+    heard = _speech_key(text)
+    if not heard:
+        return False
+    return any(heard in _speech_key(said) for said in recent_robot_speech(OWN_VOICE_WINDOW_S))
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = (os.getenv(name) or "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else default
+    except ValueError:
+        logger.warning("%s=%r is not a number; using %s", name, raw, default)
+        return default
+
+
+def _env_int(name: str) -> int | None:
+    raw = (os.getenv(name) or "").strip()
+    try:
+        return int(raw) if raw else None
+    except ValueError:
+        logger.warning("%s=%r is not an integer; ignoring it", name, raw)
+        return None
+
+
+def _ack_phrases_from_env() -> tuple[str, ...]:
+    """``STACKCHAN_VOICE_ACK_PHRASES``: comma-separated; ``off`` disables."""
+    raw = os.getenv("STACKCHAN_VOICE_ACK_PHRASES")
+    if raw is None or not raw.strip():
+        return DEFAULT_ACK_PHRASES
+    if raw.strip().lower() in {"off", "none", "0", "false"}:
+        return ()
+    return tuple(p.strip() for p in raw.split(",") if p.strip())
 
 _owner_counter = count(1)
 
@@ -84,6 +141,16 @@ class VoiceModeConfig:
     #: the stream opens only while someone is talking (cloud engines such as
     #: Soniox bill for the time a stream is open).
     always_stream: bool = False
+    #: After the robot answers a request, the next utterance within this many
+    #: seconds is taken as a request without saying the robot's name again
+    #: (0 turns it off).
+    conversation_s: float = DEFAULT_CONVERSATION_S
+    #: Short phrases played at once when the robot is called, while the reply
+    #: is still being made. Synthesised once when voice mode starts.
+    ack_phrases: tuple[str, ...] = DEFAULT_ACK_PHRASES
+    #: How long the recogniser waits for silence before ending an utterance
+    #: (engines that support it; None = engine default).
+    endpoint_ms: int | None = None
 
     @classmethod
     def from_env(cls) -> "VoiceModeConfig":
@@ -103,6 +170,9 @@ class VoiceModeConfig:
             model=(os.getenv("STACKCHAN_VOICE_STT_MODEL") or "").strip() or None,
             wake_words=words or DEFAULT_WAKE_WORDS,
             always_stream=os.getenv("STACKCHAN_VOICE_ALWAYS_STREAM", "").strip().lower() in {"1", "on", "true", "yes"},
+            conversation_s=_env_float("STACKCHAN_VOICE_CONVERSATION_S", DEFAULT_CONVERSATION_S),
+            ack_phrases=_ack_phrases_from_env(),
+            endpoint_ms=_env_int("STACKCHAN_VOICE_ENDPOINT_MS"),
         )
 
     def stream_options(self) -> dict[str, Any]:
@@ -115,6 +185,8 @@ class VoiceModeConfig:
         }
         if self.model:
             opts["model"] = self.model
+        if self.endpoint_ms:
+            opts["max_endpoint_delay_ms"] = self.endpoint_ms
         return opts
 
 
@@ -139,6 +211,14 @@ class VoiceMode:
         self._last_listen_start_at: float | None = None
         self._was_speaking = False
         self._speech_ended_at: float | None = None
+        self._last_command_at: float | None = None
+        # Quick acknowledgements ("うん！"), synthesised once at start.
+        self._ack_clips: list[bytes] = []
+        self._ack_next = 0
+        self._ack_playing = False
+        # True once the robot speaks something other than an acknowledgement.
+        self._reply_spoken = False
+        self._dropped_echo = 0
         self._restart_backoff_s = 1.0
         # status
         self._capture_state = "stopped"
@@ -177,6 +257,8 @@ class VoiceMode:
             asyncio.create_task(self._listen_watchdog_loop(), name="stackchan-voice-watchdog"),
             asyncio.create_task(self._asr_loop(), name="stackchan-voice-asr"),
         ]
+        if self._config.ack_phrases and not self._ack_clips:
+            self._spawn(self._prepare_ack_clips())
         logger.info("voice mode started (engine=%s, wake=%s)", self._config.engine, ",".join(self._config.wake_words))
         return self.status()
 
@@ -219,11 +301,14 @@ class VoiceMode:
             "wake_words": list(self._config.wake_words),
             "hook_configured": bool(self._config.hook_url),
             "armed": self._wake.armed_at(now) if now is not None else False,
+            "conversation_s": self._config.conversation_s,
+            "ack_clips": len(self._ack_clips),
             "frames": self._frames,
             "utterances": self._utterances,
             "wakes": self._wakes,
             "commands": self._commands,
             "dropped_while_speaking": self._dropped_while_speaking,
+            "dropped_own_voice": self._dropped_echo,
             "last_audio_age_ms": int((now - self._last_audio_at) * 1000)
             if now is not None and self._last_audio_at is not None
             else None,
@@ -302,10 +387,55 @@ class VoiceMode:
                 self._drain_one(self._pcm_queue)
                 self._pcm_queue.put_nowait(pcm)
 
+    def _open_conversation(self, now: float) -> None:
+        """The robot just stopped talking: if it was answering a request, let
+        the next utterance be a request without the robot's name."""
+        reply_spoken, self._reply_spoken = self._reply_spoken, False
+        if (
+            reply_spoken  # not just the quick acknowledgement
+            and self._config.conversation_s > 0
+            and self._last_command_at is not None
+            and now - self._last_command_at < CONVERSATION_AFTER_COMMAND_S
+        ):
+            self._wake.arm(now, self._config.conversation_s)
+
+    async def _prepare_ack_clips(self) -> None:
+        from ..tts.orchestrator import synthesize_pcm
+
+        clips: list[bytes] = []
+        for phrase in self._config.ack_phrases:
+            try:
+                clips.append(await synthesize_pcm(phrase))
+            except Exception as exc:  # acknowledgements are optional
+                logger.warning("voice mode: could not prepare acknowledgement %r: %s", phrase, exc)
+        self._ack_clips = clips
+        logger.info("voice mode: %d acknowledgement clip(s) ready", len(clips))
+
+    async def _play_ack(self) -> None:
+        """Answer at once ("うん！") while the real reply is being made."""
+        if not self._ack_clips or not self._device_connected() or self._speaking():
+            return
+        index = self._ack_next % len(self._ack_clips)
+        clip = self._ack_clips[index]
+        self._ack_next += 1
+        from ..tts.orchestrator import note_robot_speech, send_pcm_audio
+
+        if index < len(self._config.ack_phrases):
+            note_robot_speech(self._config.ack_phrases[index])
+        self._ack_playing = True
+        try:
+            await send_pcm_audio(self._gateway, clip, source_label="voice-ack")
+        except Exception as exc:  # feedback only
+            logger.debug("voice mode acknowledgement failed: %s", exc)
+        finally:
+            self._ack_playing = False
+
     def _rearm_due(self, now: float) -> bool:
         """Should the watchdog start device listening again at ``now``?"""
         if self._speaking():
             self._was_speaking = True
+            if not self._ack_playing:
+                self._reply_spoken = True
             return False  # the device is talking; re-arm once it is done
         if self._was_speaking:
             # First check since the robot stopped talking. The clock starts
@@ -313,6 +443,7 @@ class VoiceMode:
             # only looks once a second, so that time is already >= 1 s old.
             self._was_speaking = False
             self._speech_ended_at = now
+            self._open_conversation(now)
             return False
         if self._speech_ended_at is not None and now - self._speech_ended_at < SPEECH_END_GRACE_S:
             # The TTS lock is released a moment before the device finishes
@@ -401,6 +532,13 @@ class VoiceMode:
             logger.debug("voice mode dropped utterance while speaking: %s", text)
             self._recent.append({"at": time.time(), "text": text, "decision": "dropped_while_speaking"})
             return Decision("ignore")
+        if _is_own_voice(text):
+            # The microphone heard the robot (e.g. from a PC speaker) after
+            # it finished; taken as a request it would answer itself.
+            self._dropped_echo += 1
+            logger.info("voice mode ignored its own voice: %s", text)
+            self._recent.append({"at": time.time(), "text": text, "decision": "own_voice"})
+            return Decision("ignore")
         decision = self._wake.on_utterance(text, asyncio.get_running_loop().time())
         entry = {
             "at": time.time(),
@@ -418,12 +556,15 @@ class VoiceMode:
             self._wakes += 1
             logger.info("voice mode: called (%s)", text)
             self._spawn(self._set_face("surprised"))
+            self._spawn(self._play_ack())
             self._spawn(self._relax_face_if_no_follow_up(self._commands, self._wakes))
         elif decision.kind == "command":
             self._commands += 1
             self._last_command = decision.text
+            self._last_command_at = asyncio.get_running_loop().time()
             logger.info("voice mode command: %s", decision.text)
             self._spawn(self._set_face("thinking"))
+            self._spawn(self._play_ack())
             self._spawn(self._dispatch(decision.text, text))
         return decision
 

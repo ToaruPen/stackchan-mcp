@@ -88,13 +88,30 @@ documented-only.
   stutters; it was smooth only while face follow streamed the camera fast.
 - `say` can play on a speaker attached to the gateway PC, such as a
   Bluetooth speaker the robot cannot reach itself (its ESP32-S3 has
-  Bluetooth LE only). `STACKCHAN_TTS_OUTPUT=speaker` plays the full-rate
-  audio on the PC and sends the robot the speech muted, so it only moves
+  Bluetooth LE only). `STACKCHAN_TTS_OUTPUT=speaker` plays the speech on
+  the PC (at the rate it reaches the orchestrator: 16 kHz from the built-in
+  engines) and sends the robot the speech muted, so it only moves
   its mouth; `both` plays on both. `STACKCHAN_TTS_SPEAKER` picks the
   output by part of its name, `STACKCHAN_TTS_SPEAKER_DELAY_MS` (default
   200) delays the mouth to match the speaker's latency. If the speaker
   cannot be opened the robot speaks aloud as before. New extra:
   `tts-speaker` (miniaudio, already in `tts-irodori` / `tts-elevenlabs`).
+- Voice mode answers sooner and keeps a conversation going:
+  - When called it says a short acknowledgement at once (`うん！`,
+    `えっとね`; `STACKCHAN_VOICE_ACK_PHRASES`, `off` disables), synthesised
+    once at start so it plays without waiting for the engine.
+  - After it answers a request, the next utterance within
+    `STACKCHAN_VOICE_CONVERSATION_S` (default 20, `0` disables) is a request
+    without the robot's name. The acknowledgement alone does not open it.
+  - Words the robot itself said in the last few seconds are ignored when
+    the microphone hears them back (from a PC speaker, say), so it does not
+    answer itself.
+  - `STACKCHAN_VOICE_ENDPOINT_MS` sets how long a pause ends an utterance
+    (Soniox default 1000).
+- `say` calls on one device are spoken in the order they arrive, even when a
+  later one finishes synthesising first. `say(pipelined=true)` skips the HTTP
+  command queue, so a reply sent sentence by sentence has the next sentence
+  synthesised while the previous one plays.
 
 ### Studio
 

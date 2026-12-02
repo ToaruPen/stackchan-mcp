@@ -3057,6 +3057,19 @@ def create_server(notify_config: NotifyConfig | None = None) -> StackChanServer:
                                 "Ignored by engines that do not support it."
                             ),
                         },
+                        "pipelined": {
+                            "type": "boolean",
+                            "description": (
+                                "Speak a reply sentence by sentence: send each "
+                                "sentence as its own say with pipelined=true. "
+                                "The next sentence is synthesised while the "
+                                "previous one plays, and pipelined calls are "
+                                "spoken in the order they arrive. Over HTTP "
+                                "they skip the command queue, so other queued "
+                                "commands may run while they play."
+                            ),
+                            "default": False,
+                        },
                     },
                     "required": ["text"],
                 },

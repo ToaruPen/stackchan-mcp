@@ -203,6 +203,12 @@ class WakeTracker:
     def reset(self) -> None:
         self._armed_until = None
 
+    def arm(self, now: float, seconds: float) -> None:
+        """Take the next utterance within ``seconds`` as a request without the name."""
+        until = now + seconds
+        if self._armed_until is None or until > self._armed_until:
+            self._armed_until = until
+
     def on_utterance(self, text: str, now: float) -> Decision:
         text = text.strip()
         if not text:

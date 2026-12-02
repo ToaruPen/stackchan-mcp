@@ -20,6 +20,8 @@ import asyncio
 import json
 import logging
 import os
+import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
@@ -192,6 +194,85 @@ async def _radio_awake_for_speech(esp32: Any, device_id: str | None) -> AsyncIte
             await release_wifi_power_save(owner)
         except Exception as exc:
             logger.debug("speech wifi power-save release failed: %s", exc)
+
+
+#: What the robot said recently (monotonic time, text). Voice mode uses it to
+#: ignore its own voice when the microphone hears it, e.g. from a PC speaker.
+_robot_speech: deque[tuple[float, str]] = deque(maxlen=16)
+
+
+def note_robot_speech(text: str) -> None:
+    _robot_speech.append((time.monotonic(), text))
+
+
+def recent_robot_speech(within_s: float) -> list[str]:
+    cutoff = time.monotonic() - within_s
+    return [text for at, text in _robot_speech if at >= cutoff]
+
+
+class _SpeechQueue:
+    """Tickets that make say() calls on one device speak in arrival order."""
+
+    def __init__(self) -> None:
+        self.next_ticket = 0
+        self.serving = 0
+        self.finished: set[int] = set()
+        self.cond = asyncio.Condition()
+
+    def take(self) -> int:
+        ticket = self.next_ticket
+        self.next_ticket += 1
+        return ticket
+
+    async def wait_turn(self, ticket: int) -> None:
+        async with self.cond:
+            await self.cond.wait_for(lambda: self.serving == ticket)
+
+    async def finish(self, ticket: int) -> None:
+        """Mark ``ticket`` done (spoken, failed or cancelled) and let the next one go."""
+        async with self.cond:
+            self.finished.add(ticket)
+            while self.serving in self.finished:
+                self.finished.discard(self.serving)
+                self.serving += 1
+            self.cond.notify_all()
+
+
+#: Keyed by (event loop, device id): asyncio primitives belong to one loop.
+_speech_queues: dict[tuple[int, str | None], _SpeechQueue] = {}
+
+
+def _speech_queue(device_id: str | None) -> _SpeechQueue:
+    key = (id(asyncio.get_running_loop()), device_id)
+    queue = _speech_queues.get(key)
+    if queue is None:
+        queue = _speech_queues[key] = _SpeechQueue()
+    return queue
+
+
+async def synthesize_pcm(
+    text: str,
+    *,
+    voice: str | None = None,
+    registry: EngineRegistry | None = None,
+) -> bytes:
+    """Synthesise ``text`` to device-rate PCM without speaking it.
+
+    For audio that is played later or repeatedly (voice mode's quick
+    acknowledgements). Emoji are stripped for engines without emoji-style
+    support, as in :func:`synthesize_and_send`.
+    """
+    name = voice or _resolve_default_engine()
+    engine = (registry if registry is not None else get_registry()).get(name)
+    if engine is None:
+        raise NotImplementedError(f"TTS engine '{name}' is not registered")
+    tts_text = text if getattr(engine, "supports_emoji_style", False) else strip_emoji_for_plain_tts(text)
+    if not tts_text.strip():
+        raise ValueError("nothing to synthesise")
+    pcm = await engine.synthesize(tts_text)
+    if not pcm:
+        raise RuntimeError(f"Engine '{name}' produced no PCM data")
+    return pcm
 
 
 def _send_due(next_send_time: float, sent: int, first_sent_at: float | None, frame_period_s: float) -> float:
@@ -564,6 +645,43 @@ async def synthesize_and_send(
             "BinaryProtocol header wrapping is not yet supported."
         )
 
+    # Speak in arrival order. Synthesis runs before the TTS lock, so a
+    # second say() can synthesise while the first plays; without a ticket a
+    # short second sentence that finished synthesising first would jump
+    # the queue and be spoken first.
+    order = _speech_queue(device_id)
+    ticket = order.take()
+    try:
+        return await _synthesize_and_send_in_order(
+            order, ticket, engine, voice, tts_text, text, face,
+            speaker_id, speaker_name, reference_audio, text_stripped,
+            should_redispatch_face_after_speech, gateway, device_id,
+        )
+    finally:
+        await order.finish(ticket)
+
+
+async def _synthesize_and_send_in_order(
+    order: "_SpeechQueue",
+    ticket: int,
+    engine: Any,
+    voice: str,
+    tts_text: str,
+    text: str,
+    face: str | None,
+    speaker_id: Any,
+    speaker_name: Any,
+    reference_audio: Any,
+    text_stripped: bool,
+    should_redispatch_face_after_speech: bool,
+    gateway: "Gateway",
+    device_id: str | None,
+) -> dict[str, Any]:
+    face_dispatched = False
+    face_error: str | None = None
+    face_redispatched = False
+    face_redispatch_error: str | None = None
+
     # Engine failures (HTTP errors from VOICEVOX, malformed WAV from
     # the synthesiser, etc.) are translated to RuntimeError so the
     # MCP layer's narrow exception filter still produces clean error
@@ -610,6 +728,10 @@ async def synthesize_and_send(
             face,
             device_id,
         )
+
+    # Wait until every earlier say() on this device has been spoken.
+    await order.wait_turn(ticket)
+    note_robot_speech(tts_text)
 
     # Hand the PCM off to the shared encode-and-push path. Engines that
     # have already resampled to DEVICE_SAMPLE_RATE (the documented
@@ -767,8 +889,9 @@ async def send_pcm_audio(
             "BinaryProtocol header wrapping is not yet supported."
         )
 
-    # The PC speaker (STACKCHAN_TTS_OUTPUT=speaker/both) plays the original,
-    # full-rate audio rather than the 16 kHz copy sent to the device.
+    # The PC speaker (STACKCHAN_TTS_OUTPUT=speaker/both) plays the audio at
+    # the rate it arrived (engines already resample to 16 kHz; external PCM
+    # may be higher), not the copy resampled for the device.
     speaker_pcm, speaker_rate = pcm, source_rate
 
     # Resample to the device's rate before Opus encoding. ``encode_opus_frames``

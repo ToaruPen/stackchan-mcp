@@ -872,6 +872,9 @@ The same Soniox engine also works for `listen(engine="soniox")`.
 | `STACKCHAN_VOICE_STT_ENGINE` | `soniox` if `SONIOX_API_KEY` is set, else `faster-whisper` | Any registered STT engine |
 | `STACKCHAN_VOICE_STT_MODEL` | engine default | Engine-specific model |
 | `STACKCHAN_VOICE_ALWAYS_STREAM` | unset | By default a streaming engine's connection opens only while someone is talking. This is an energy gate with 0.5 s pre-roll that closes 2 s after speech, so Soniox bills only for talking time. Set `1` to keep the connection open all the time |
+| `STACKCHAN_VOICE_CONVERSATION_S` | `20` | After the robot answers a request, the next utterance within this many seconds is taken as a request without its name. `0` turns it off |
+| `STACKCHAN_VOICE_ACK_PHRASES` | `うん！,えっとね` | Short phrases the robot says at once when called, while the reply is being made (synthesised once at start, so they play without delay). `off` turns them off |
+| `STACKCHAN_VOICE_ENDPOINT_MS` | engine default (Soniox 1000) | How long a pause ends an utterance. Lower answers sooner but may cut a sentence at a pause |
 | `STACKCHAN_VOICE_WAKE_WORDS` | `スタックチャン,スタックちゃん,すたっくちゃん,stackchan,stack chan` | Comma-separated names |
 | `STACKCHAN_VOICE_HOOK_URL` | unset | Receives `{"type": "voice_command", "text", "utterance", "engine", "device_id", "at"}` |
 | `STACKCHAN_VOICE_HOOK_TOKEN` | `STACKCHAN_TOKEN` | Bearer token for the hook |

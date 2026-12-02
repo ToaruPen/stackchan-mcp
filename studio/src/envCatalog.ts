@@ -160,6 +160,9 @@ export const ENV_GROUPS: EnvGroup[] = [
       { key: "STACKCHAN_VOICE_WAKE_WORDS", label: "呼び名（カンマ区切り）", placeholder: "スタックチャン,stack chan" },
       { key: "STACKCHAN_VOICE_HOOK_URL", label: "用件の送り先 URL", placeholder: "http://127.0.0.1:7872/voice" },
       { key: "STACKCHAN_VOICE_HOOK_TOKEN", label: "送り先のトークン", kind: "secret", hint: "未設定なら STACKCHAN_TOKEN を使います。" },
+      { key: "STACKCHAN_VOICE_CONVERSATION_S", label: "返事のあと名前なしで話せる秒数", kind: "number", placeholder: "20（0 で無効）" },
+      { key: "STACKCHAN_VOICE_ACK_PHRASES", label: "呼ばれた直後の相づち（カンマ区切り）", placeholder: "うん！,えっとね（off で無効）" },
+      { key: "STACKCHAN_VOICE_ENDPOINT_MS", label: "話し終わりとみなす無音（ミリ秒）", kind: "number", placeholder: "エンジンの既定（Soniox は 1000）" },
     ],
   },
   {

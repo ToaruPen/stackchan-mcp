@@ -239,6 +239,17 @@ def build_app(
     )
 
 
+def _is_pipelined_say(tool_name: str, arguments: dict[str, Any]) -> bool:
+    """``say`` with ``pipelined: true`` skips the command queue.
+
+    The queue runs one command at a time, so the next sentence of a reply
+    would wait for the previous one to finish playing before it is even
+    synthesised. Pipelined say calls keep their own arrival order (see
+    ``tts.orchestrator``).
+    """
+    return tool_name == "say" and arguments.get("pipelined") is True
+
+
 def _install_queue_tool_handler(
     server: Any,
     *,
@@ -258,7 +269,7 @@ def _install_queue_tool_handler(
                     f"Input validation error: {exc.message}"
                 )
 
-        if tool_name in BYPASS_TOOLS:
+        if tool_name in BYPASS_TOOLS or _is_pipelined_say(tool_name, arguments):
             content = await _dispatch_mcp_tool(tool_name, arguments, gateway)
             return _tool_result(content)
 

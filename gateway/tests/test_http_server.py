@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 import pytest
@@ -823,3 +824,40 @@ async def test_command_queue_raises_queue_full_directly() -> None:
                 enqueued_at=0.0,
             )
         )
+
+
+@pytest.mark.asyncio
+async def test_pipelined_say_skips_the_command_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The next sentence must not wait in the queue behind the one playing."""
+    import stackchan_mcp.http_server as http_server
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_dispatch_tool(name: str, arguments: dict[str, Any], gateway: Any):
+        calls.append((name, dict(arguments)))
+        from mcp.types import TextContent
+
+        return [TextContent(type="text", text=json.dumps({"spoke": True}))]
+
+    monkeypatch.setattr(http_server, "_dispatch_mcp_tool", fake_dispatch_tool)
+    queue = CommandQueue(capacity=2)
+
+    async def dispatch(_item: QueueItem):
+        raise AssertionError("pipelined say must not enter the command queue")
+
+    app = build_app(
+        queue, gateway=FakeGateway(), owner_id="owner-test", host="127.0.0.1", port=8767, dispatch_fn=dispatch
+    )
+    async with _client(app) as client:
+        session_id = await _initialize(client)
+        await _call_tool(client, session_id=session_id, name="say", arguments={"text": "こんにちは", "pipelined": True})
+    assert calls == [("say", {"text": "こんにちは", "pipelined": True})]
+    assert queue.depth == 0
+
+
+def test_only_pipelined_say_bypasses() -> None:
+    from stackchan_mcp.http_server import _is_pipelined_say
+
+    assert _is_pipelined_say("say", {"text": "x", "pipelined": True})
+    assert not _is_pipelined_say("say", {"text": "x"})
+    assert not _is_pipelined_say("move_head", {"pipelined": True})

@@ -786,6 +786,9 @@ Vosk・whisper.cpp・他のクラウドサービス等を `listen` API を変え
 | `STACKCHAN_VOICE_STT_ENGINE` | `SONIOX_API_KEY` があれば `soniox`、なければ `faster-whisper` | 登録されている任意の STT エンジン |
 | `STACKCHAN_VOICE_STT_MODEL` | エンジンの既定 | エンジンごとのモデル |
 | `STACKCHAN_VOICE_ALWAYS_STREAM` | 未設定 | 既定では、ストリーミングに対応したエンジンの接続を、話し声がする間だけ開きます。音量で判定し、話し始めの 0.5 秒前から送り、話し終えて 2 秒で閉じます。Soniox の課金は話している時間だけになります。`1` にすると、常に接続したままにします |
+| `STACKCHAN_VOICE_CONVERSATION_S` | `20` | ロボットが返事をしたあと、この秒数のうちに話した言葉は名前なしでも依頼として扱います。`0` で無効 |
+| `STACKCHAN_VOICE_ACK_PHRASES` | `うん！,えっとね` | 呼ばれた直後、返事を作っている間にすぐ言う短い相づち（開始時に一度だけ合成するので待たずに鳴ります）。`off` で無効 |
+| `STACKCHAN_VOICE_ENDPOINT_MS` | エンジンの既定（Soniox は 1000） | どれだけ黙ったら話し終わりとみなすか。短くすると早く返事しますが、間を置いた文が途中で切れることがあります |
 | `STACKCHAN_VOICE_WAKE_WORDS` | `スタックチャン,スタックちゃん,すたっくちゃん,stackchan,stack chan` | 呼び名（カンマ区切り） |
 | `STACKCHAN_VOICE_HOOK_URL` | 未設定 | `{"type": "voice_command", "text", "utterance", "engine", "device_id", "at"}` を受け取る URL |
 | `STACKCHAN_VOICE_HOOK_TOKEN` | `STACKCHAN_TOKEN` | フックに送る Bearer トークン |

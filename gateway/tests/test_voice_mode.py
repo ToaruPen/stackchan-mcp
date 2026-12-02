@@ -164,3 +164,138 @@ def test_rearm_waits_for_recent_audio_or_listen_start(monkeypatch: pytest.Monkey
     mode._last_audio_at = 5.0
     assert mode._rearm_due(6.0) is False
     assert mode._rearm_due(5.0 + voice_mode.LISTEN_RESTART_AFTER_S) is True
+
+
+# --- seamless conversation ----------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_reply_opens_a_conversation_without_the_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    mode, sent = make_mode(monkeypatch)
+    lock: asyncio.Lock = mode._gateway.esp32.connection.tts_lock
+    await mode.handle_utterance("スタックチャン、今日の天気は？")
+    now = asyncio.get_running_loop().time()
+    async with lock:  # the robot answers
+        assert mode._rearm_due(now) is False
+    mode._rearm_due(now + 1)  # first check after the answer: opens the window
+    decision = await mode.handle_utterance("明日はどう？")
+    await asyncio.sleep(0)
+    assert (decision.kind, decision.how) == ("command", "follow_up")
+    assert sent == ["今日の天気は", "明日はどう"]
+
+
+@pytest.mark.asyncio
+async def test_unprompted_speech_does_not_open_a_conversation(monkeypatch: pytest.MonkeyPatch) -> None:
+    mode, sent = make_mode(monkeypatch)
+    lock: asyncio.Lock = mode._gateway.esp32.connection.tts_lock
+    now = asyncio.get_running_loop().time()
+    async with lock:  # e.g. autonomous chatter, no request before it
+        mode._rearm_due(now)
+    mode._rearm_due(now + 1)
+    assert (await mode.handle_utterance("今日のご飯なに？")).kind == "ignore"
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_conversation_window_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    mode, _ = make_mode(monkeypatch)
+    mode._config.conversation_s = 0
+    lock: asyncio.Lock = mode._gateway.esp32.connection.tts_lock
+    await mode.handle_utterance("スタックチャン、こんにちは")
+    now = asyncio.get_running_loop().time()
+    async with lock:
+        mode._rearm_due(now)
+    mode._rearm_due(now + 1)
+    assert (await mode.handle_utterance("元気？")).kind == "ignore"
+
+
+@pytest.mark.asyncio
+async def test_call_plays_a_cached_acknowledgement(monkeypatch: pytest.MonkeyPatch) -> None:
+    import stackchan_mcp.tts.orchestrator as orchestrator
+
+    mode, _ = make_mode(monkeypatch)
+    played: list[tuple[bytes, str]] = []
+
+    async def fake_send(gateway: Any, pcm: bytes, **kw: Any) -> dict[str, Any]:
+        played.append((pcm, kw.get("source_label", "")))
+        return {}
+
+    monkeypatch.setattr(orchestrator, "send_pcm_audio", fake_send)
+    mode._ack_clips = [b"un", b"etto"]
+    await mode.handle_utterance("スタックチャン、歌って")
+    await mode.handle_utterance("スタックチャン")
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert played == [(b"un", "voice-ack"), (b"etto", "voice-ack")]
+
+
+@pytest.mark.asyncio
+async def test_acknowledgement_clips_are_synthesised_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import stackchan_mcp.tts.orchestrator as orchestrator
+
+    mode, _ = make_mode(monkeypatch)
+    mode._config.ack_phrases = ("うん！", "えっとね")
+    texts: list[str] = []
+
+    async def fake_synth(text: str, **kw: Any) -> bytes:
+        texts.append(text)
+        return text.encode()
+
+    monkeypatch.setattr(orchestrator, "synthesize_pcm", fake_synth)
+    await mode._prepare_ack_clips()
+    assert texts == ["うん！", "えっとね"]
+    assert mode.status()["ack_clips"] == 2
+
+
+def test_conversation_ack_and_endpoint_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STACKCHAN_VOICE_CONVERSATION_S", "15")
+    monkeypatch.setenv("STACKCHAN_VOICE_ACK_PHRASES", "うん！, まかせて")
+    monkeypatch.setenv("STACKCHAN_VOICE_ENDPOINT_MS", "600")
+    config = VoiceModeConfig.from_env()
+    assert config.conversation_s == 15
+    assert config.ack_phrases == ("うん！", "まかせて")
+    assert config.stream_options()["max_endpoint_delay_ms"] == 600
+    monkeypatch.setenv("STACKCHAN_VOICE_ACK_PHRASES", "off")
+    monkeypatch.delenv("STACKCHAN_VOICE_ENDPOINT_MS")
+    config = VoiceModeConfig.from_env()
+    assert config.ack_phrases == ()
+    assert "max_endpoint_delay_ms" not in config.stream_options()
+
+
+@pytest.fixture(autouse=True)
+def _clear_robot_speech():
+    from stackchan_mcp.tts import orchestrator
+
+    orchestrator._robot_speech.clear()
+    yield
+    orchestrator._robot_speech.clear()
+
+
+@pytest.mark.asyncio
+async def test_own_voice_heard_after_speaking_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stackchan_mcp.tts.orchestrator import note_robot_speech
+
+    mode, sent = make_mode(monkeypatch)
+    mode._wake.arm(asyncio.get_running_loop().time(), 20)  # in a conversation
+    note_robot_speech("うん！")
+    note_robot_speech("😊 スタックちゃん、ホットケーキがすきます。")
+    assert (await mode.handle_utterance("うん。")).kind == "ignore"
+    assert (await mode.handle_utterance("ホットケーキがすきます")).kind == "ignore"
+    assert mode.status()["dropped_own_voice"] == 2
+    assert (await mode.handle_utterance("明日は晴れる？")).kind == "command"
+    await asyncio.sleep(0)
+    assert sent == ["明日は晴れる"]
+
+
+@pytest.mark.asyncio
+async def test_acknowledgement_alone_does_not_open_a_conversation(monkeypatch: pytest.MonkeyPatch) -> None:
+    mode, sent = make_mode(monkeypatch)
+    lock: asyncio.Lock = mode._gateway.esp32.connection.tts_lock
+    await mode.handle_utterance("スタックチャン、歌って")
+    now = asyncio.get_running_loop().time()
+    mode._ack_playing = True
+    async with lock:  # only the quick "うん！" so far
+        mode._rearm_due(now)
+    mode._ack_playing = False
+    mode._rearm_due(now + 1)
+    assert (await mode.handle_utterance("ねえねえ")).kind == "ignore"
