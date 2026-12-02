@@ -58,38 +58,56 @@ TTS_PLAYBACK_LEAD_FRAMES = 8
 _WIFI_SET_POWER_SAVE_TOOL = "self.wifi.set_power_save"
 
 
-def _device_has_tool(esp32: Any, name: str) -> bool:
-    """Did the default device list ``name`` in its tools?"""
-    if not callable(getattr(esp32, "call_tool", None)):
+def _device_has_tool(owner: Any, name: str) -> bool:
+    """Does the device behind ``owner`` list ``name`` in its tools?
+
+    ``owner`` is the manager (default device: its ``connection``) or one
+    device connection.
+    """
+    if not callable(getattr(owner, "call_tool", None)):
         return False
-    tools = getattr(getattr(esp32, "connection", None), "tools", None)
+    tools = getattr(owner, "tools", None)
+    if tools is None:
+        tools = getattr(getattr(owner, "connection", None), "tools", None)
     return isinstance(tools, list) and any(
         isinstance(tool, dict) and tool.get("name") == name for tool in tools
     )
 
 
+def _speech_lease_owner(esp32: Any, device_id: str | None) -> Any:
+    """The object to take the speech Wi-Fi lease on.
+
+    Leases are refcounted per object. The camera stream, face follow and
+    the head lane all lease on the ``ESP32Manager`` for the default device,
+    so speech to the default device must use that same key: separate keys
+    for one radio would each restore their own saved mode over the other's.
+    Another device has no other holders, so its own connection is used.
+    """
+    if device_id is None or device_id == getattr(esp32, "default_device_id", None):
+        return esp32
+    connection_for = getattr(esp32, "connection_for", None)
+    try:
+        return connection_for(device_id) if callable(connection_for) else None
+    except Exception:
+        return None
+
+
 @asynccontextmanager
 async def _radio_awake_for_speech(esp32: Any, device_id: str | None) -> AsyncIterator[None]:
-    """Keep the device's Wi-Fi out of power save while it speaks.
+    """Keep the speaking device's Wi-Fi out of power save while it speaks.
 
     In power save the radio dozes between beacons and audio frames arrive
     in clumps, so speech stutters. The camera holds the same kind of lease
     while it streams fast, which is why speech sounded smooth only while
     face follow was tracking someone. Best effort: a device or test double
     without the power-save tool just speaks as before.
-
-    The lease is keyed on the ``ESP32Manager`` (``gateway.esp32``), the
-    object the camera stream, face follow and head lane lease on: leases
-    are refcounted per object, and separate keys for one radio would each
-    restore their own saved mode over the other's. ``device_id`` is not
-    used for that reason; the other holders also target the default device.
     """
-    del device_id
-    if not _device_has_tool(esp32, _WIFI_SET_POWER_SAVE_TOOL):
+    owner = _speech_lease_owner(esp32, device_id)
+    if owner is None or not _device_has_tool(owner, _WIFI_SET_POWER_SAVE_TOOL):
         yield  # older firmware (or a test double): nothing to lease
         return
     try:
-        await acquire_wifi_power_save(esp32)
+        await acquire_wifi_power_save(owner)
     except Exception as exc:  # never block speech on it
         logger.debug("speech wifi power-save lease failed: %s", exc)
         yield
@@ -98,7 +116,7 @@ async def _radio_awake_for_speech(esp32: Any, device_id: str | None) -> AsyncIte
         yield
     finally:
         try:
-            await release_wifi_power_save(esp32)
+            await release_wifi_power_save(owner)
         except Exception as exc:
             logger.debug("speech wifi power-save release failed: %s", exc)
 

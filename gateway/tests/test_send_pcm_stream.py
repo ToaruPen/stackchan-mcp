@@ -700,3 +700,44 @@ async def test_stream_skips_wifi_lease_without_the_device_tool(fake_opuslib):
 
     await send_pcm_stream(_FakeGateway(esp32), producer())
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_speech_lease_targets_the_speaking_device():
+    """The default device shares the manager key; another device leases on its own connection."""
+    from stackchan_mcp import wifi_power_save
+    from stackchan_mcp.tts.orchestrator import _radio_awake_for_speech
+
+    calls: list[tuple[str, str]] = []
+
+    class _Conn:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.tools = [{"name": "self.wifi.set_power_save"}]
+
+        async def call_tool(self, tool: str, args: dict[str, Any]) -> tuple[dict[str, Any], None]:
+            calls.append((self.name, args["mode"]))
+            return {"ok": True, "previous": "min_modem", "current": args["mode"]}, None
+
+    default, other = _Conn("A"), _Conn("B")
+
+    class _Manager:
+        default_device_id = "A"
+        connection = default
+
+        async def call_tool(self, tool: str, args: dict[str, Any]) -> tuple[dict[str, Any], None]:
+            return await default.call_tool(tool, args)
+
+        def connection_for(self, device_id: str | None) -> _Conn | None:
+            return {"A": default, "B": other}.get(device_id or "A")
+
+    wifi_power_save._clear_for_tests()
+    try:
+        async with _radio_awake_for_speech(_Manager(), "B"):
+            assert calls == [("B", "none")]
+        assert calls == [("B", "none"), ("B", "min_modem")]
+        calls.clear()
+        async with _radio_awake_for_speech(_Manager(), "A"):
+            assert calls == [("A", "none")]
+    finally:
+        wifi_power_save._clear_for_tests()
