@@ -19,6 +19,8 @@ Settings:
   (default ``http://127.0.0.1:26538``).
 * ``STACKCHAN_MUSIC_CLIENT_ID`` — id the gateway authorizes as
   (default ``stackchan-mcp``).
+* ``STACKCHAN_MUSIC_TOKEN_FILE`` — where the token is kept
+  (default ``~/.stackchan/pear-desktop-token.json``).
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 URL_ENV = "STACKCHAN_MUSIC_URL"
 CLIENT_ID_ENV = "STACKCHAN_MUSIC_CLIENT_ID"
+TOKEN_FILE_ENV = "STACKCHAN_MUSIC_TOKEN_FILE"
 DEFAULT_URL = "http://127.0.0.1:26538"
 DEFAULT_CLIENT_ID = "stackchan-mcp"
 API_PREFIX = "/api/v1"
@@ -233,7 +236,7 @@ class PearMusicClient:
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.client_id = client_id
-        self._token_file = os.path.expanduser(token_file) if token_file else None
+        self.token_file = os.path.expanduser(token_file) if token_file else None
         self._timeout = aiohttp.ClientTimeout(total=timeout_s)
         # The first authorization waits for a click in Pear Desktop's dialog.
         self._auth_timeout = aiohttp.ClientTimeout(total=auth_timeout_s)
@@ -245,10 +248,10 @@ class PearMusicClient:
     # -- token ------------------------------------------------------------
 
     def _load_token(self) -> str | None:
-        if not self._token_file:
+        if not self.token_file:
             return None
         try:
-            with open(self._token_file, encoding="utf-8") as f:
+            with open(self.token_file, encoding="utf-8") as f:
                 saved = json.load(f)
         except (OSError, ValueError):
             return None
@@ -262,11 +265,11 @@ class PearMusicClient:
         return None
 
     def _save_token(self, token: str) -> None:
-        if not self._token_file:
+        if not self.token_file:
             return
         try:
-            os.makedirs(os.path.dirname(self._token_file), exist_ok=True)
-            with open(self._token_file, "w", encoding="utf-8") as f:
+            os.makedirs(os.path.dirname(self.token_file), exist_ok=True)
+            with open(self.token_file, "w", encoding="utf-8") as f:
                 json.dump(
                     {"base_url": self.base_url, "client_id": self.client_id, "token": token}, f
                 )
@@ -477,12 +480,14 @@ def get_music_client() -> PearMusicClient:
     global _client
     base_url = os.getenv(URL_ENV, "").strip() or DEFAULT_URL
     client_id = os.getenv(CLIENT_ID_ENV, "").strip() or DEFAULT_CLIENT_ID
+    token_file = os.getenv(TOKEN_FILE_ENV, "").strip() or DEFAULT_TOKEN_FILE
     if (
         _client is None
         or _client.base_url != base_url.rstrip("/")
         or _client.client_id != client_id
+        or _client.token_file != os.path.expanduser(token_file)
     ):
-        _client = PearMusicClient(base_url, client_id, token_file=DEFAULT_TOKEN_FILE)
+        _client = PearMusicClient(base_url, client_id, token_file=token_file)
     return _client
 
 

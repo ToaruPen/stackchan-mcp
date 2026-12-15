@@ -969,6 +969,7 @@ While voice mode is on, the music is turned down when someone calls the robot or
 |---|---|---|
 | `STACKCHAN_MUSIC_URL` | `http://127.0.0.1:26538` | Pear Desktop API Server |
 | `STACKCHAN_MUSIC_CLIENT_ID` | `stackchan-mcp` | Client id the gateway asks Pear Desktop to allow |
+| `STACKCHAN_MUSIC_TOKEN_FILE` | `~/.stackchan/pear-desktop-token.json` | Where the token Pear Desktop hands out is kept across restarts |
 | `STACKCHAN_MUSIC_DUCK` | on | `off` keeps the music level while the robot is talked to |
 | `STACKCHAN_MUSIC_DUCK_LEVEL` | `30` | Volume slider value while the music is down (30 is about a twelfth of full loudness) |
 | `STACKCHAN_MUSIC_DUCK_RELEASE_S` | `1.5` | Seconds after the robot stops talking before the music comes back |

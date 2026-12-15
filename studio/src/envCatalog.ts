@@ -211,6 +211,7 @@ export const ENV_GROUPS: EnvGroup[] = [
     vars: [
       { key: "STACKCHAN_MUSIC_URL", label: "Pear Desktop API Server の URL", placeholder: "http://127.0.0.1:26538" },
       { key: "STACKCHAN_MUSIC_CLIENT_ID", label: "許可を求めるクライアント ID", placeholder: "stackchan-mcp" },
+      { key: "STACKCHAN_MUSIC_TOKEN_FILE", label: "トークンの保存先", placeholder: "~/.stackchan/pear-desktop-token.json" },
       {
         key: "STACKCHAN_MUSIC_DUCK",
         label: "話しかけている間は音楽を下げる",

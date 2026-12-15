@@ -878,6 +878,7 @@ Vosk・whisper.cpp・他のクラウドサービス等を `listen` API を変え
 |---|---|---|
 | `STACKCHAN_MUSIC_URL` | `http://127.0.0.1:26538` | Pear Desktop の API Server |
 | `STACKCHAN_MUSIC_CLIENT_ID` | `stackchan-mcp` | ゲートウェイが Pear Desktop に許可を求めるクライアント ID |
+| `STACKCHAN_MUSIC_TOKEN_FILE` | `~/.stackchan/pear-desktop-token.json` | Pear Desktop から受け取ったトークンの保存先（再起動しても使い続ける） |
 | `STACKCHAN_MUSIC_DUCK` | オン | `off` にすると、話しかけても音楽を下げません |
 | `STACKCHAN_MUSIC_DUCK_LEVEL` | `30` | 下げている間の音量スライダーの値（30 で全開の約 1/12 の大きさ） |
 | `STACKCHAN_MUSIC_DUCK_RELEASE_S` | `1.5` | ロボットが話し終えてから音楽を戻すまでの秒数 |

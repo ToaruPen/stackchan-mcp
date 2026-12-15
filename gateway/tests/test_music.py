@@ -131,6 +131,15 @@ class FakePear:
         return web.Response(status=204)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_token_file(tmp_path, monkeypatch):
+    """Never write the developer's real Pear Desktop token."""
+    monkeypatch.setenv(music.TOKEN_FILE_ENV, str(tmp_path / "pear-token.json"))
+    music.reset_music_client()
+    yield
+    music.reset_music_client()
+
+
 @pytest_asyncio.fixture
 async def pear():
     fake = FakePear()
@@ -257,6 +266,15 @@ async def test_token_is_kept_across_clients(pear: FakePear, tmp_path) -> None:
     other = PearMusicClient(pear.base_url, "someone-else", token_file=token_file)
     with pytest.raises(music.MusicNotAuthorized):
         await other.now_playing(authorize=False)
+
+
+@pytest.mark.asyncio
+async def test_shared_client_keeps_its_token_where_the_env_says(pear: FakePear, monkeypatch, tmp_path) -> None:
+    token_file = tmp_path / "elsewhere.json"
+    monkeypatch.setenv(music.URL_ENV, pear.base_url)
+    monkeypatch.setenv(music.TOKEN_FILE_ENV, str(token_file))
+    await music.get_music_client().now_playing()
+    assert token_file.exists()
 
 
 @pytest.mark.asyncio

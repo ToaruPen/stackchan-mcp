@@ -216,7 +216,8 @@ documented-only.
   robot talks, and restores the previous slider value 1.5 s after the reply.
   A volume set meanwhile is kept. Ducking never opens Pear Desktop's allow
   dialog; the token from the first music command is kept in
-  `~/.stackchan/pear-desktop-token.json` across restarts. While the music is
+  `~/.stackchan/pear-desktop-token.json` (`STACKCHAN_MUSIC_TOKEN_FILE`) across
+  restarts. While the music is
   down, `music_now_playing` adds `ducked` and `restore_slider`. Settings:
   `STACKCHAN_MUSIC_DUCK`,
   `STACKCHAN_MUSIC_DUCK_LEVEL`, `STACKCHAN_MUSIC_DUCK_RELEASE_S`,
