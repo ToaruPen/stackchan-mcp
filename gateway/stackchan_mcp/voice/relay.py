@@ -318,9 +318,13 @@ async def run_relay_session(
         finally:
             for task in (runner, closed_task):
                 task.cancel()
-            results = await asyncio.gather(runner, closed_task, return_exceptions=True)
-        if isinstance(results[0], Exception):
-            logger.warning("voice relay stopped: %s", results[0])
+            # asyncio.wait, not gather(return_exceptions=True): if this task
+            # is itself being cancelled (the server closing the connection),
+            # gather on Python 3.14 can swallow that cancellation.
+            await asyncio.wait({runner, closed_task})
+        runner_error = None if runner.cancelled() else runner.exception()
+        if isinstance(runner_error, Exception):
+            logger.warning("voice relay stopped: %s", runner_error)
         if relay.last_error:
             logger.info("voice relay last error: %s", relay.last_error)
         if isinstance(relay, CommandRelay):
