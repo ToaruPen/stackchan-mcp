@@ -1,8 +1,26 @@
-"""Gateway-owned StackChan face-follow controller and lifecycle."""
+"""Gateway-owned StackChan face-follow controller and lifecycle.
+
+Power: face follow runs in one of two modes.
+
+* ``active`` -- someone was seen recently. The camera streams at
+  :data:`CAMERA_FPS` with the device Wi-Fi kept out of power save, the head
+  target lane is held and the controller steers the head every
+  :data:`OBSERVATION_INTERVAL_MS`.
+* ``idle`` -- nobody was seen for :data:`IDLE_AFTER_MS` and the head is back
+  home. The head lane is released (no servo commands, no servo-bus lock, the
+  device screen may time out), and the camera drops to
+  :data:`IDLE_CAMERA_FPS` with Wi-Fi power save allowed. A head or face in an
+  idle frame switches back to ``active``.
+
+The device encodes JPEG in software for every streamed frame, so the frame
+rate is the main lever on the robot's battery; the sensor itself keeps running
+in firmware either way.
+"""
 
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
@@ -22,9 +40,33 @@ from .face_follow_detector import (
 
 
 OBSERVATION_INTERVAL_MS = 100
-MAX_FRAME_AGE_MS = 180
-CAMERA_FPS = 20
-CAMERA_QUALITY = 60
+#: Frames older than this when inference finishes are dropped. Corrections
+#: are computed from the head pose at the time the frame arrived (see
+#: ``reference_pose``), so an older frame still steers correctly; at ~90 ms of
+#: CPU inference the earlier 180 ms limit discarded about a third of frames.
+MAX_FRAME_AGE_MS = 260
+#: Head poses remembered to look up the pose a frame was taken from.
+POSE_HISTORY_MS = 2_000
+#: Inference takes ~90 ms on a desktop CPU, so the controller consumes about
+#: 10 frames per second; frames beyond that were encoded and sent for nothing.
+CAMERA_FPS = 10
+IDLE_CAMERA_FPS = 2
+IDLE_OBSERVATION_INTERVAL_MS = 500
+#: Idle frames only need to show whether someone is there, not where to steer.
+IDLE_MAX_FRAME_AGE_MS = 900
+#: Without a head or face for this long (and the head home), go idle.
+IDLE_AFTER_MS = 20_000
+#: Leave idle only after this many idle frames with a head or face within
+#: IDLE_WAKE_WINDOW_MS, so a single false detection does not cost 20 s of
+#: full-rate streaming.
+IDLE_WAKE_HITS = 2
+#: Wide enough that two hits still land in it when the slow scan loses most
+#: frames to a noisy radio (seen: 9 of 10 idle frames broken for minutes).
+IDLE_WAKE_WINDOW_MS = 4_000
+#: JPEG quality. At 60 a 320x240 frame is ~10 KB; while voice mode streams
+#: microphone audio, only ~28% of such frames arrived whole. At 40 every frame
+#: arrived (measured up to 15 fps), with less radio airtime per frame.
+CAMERA_QUALITY = 40
 COMMAND_RATE_HZ = 10.0
 MAX_PENDING_AGE_MS = 180
 HOME_YAW = 0
@@ -36,11 +78,23 @@ YAW_GAIN_DEG = 44.0
 PITCH_GAIN_DEG = 15.0
 YAW_DIRECTION = 1
 PITCH_DIRECTION = -1
-MAX_STEP_DEG = 4.0
+#: Largest correction per command. Corrections are absolute targets from the
+#: head's actual (interpolated) pose when the frame arrived, so repeated frames
+#: of a still face point at the same place and a larger step does not
+#: overshoot; it lets the head catch a face near the frame edge in about half
+#: the commands that 4 degrees needed.
+MAX_STEP_DEG = 8.0
+#: Give up reading the actual head pose after this many failures in a row
+#: (older firmware without ``cached_motion_state``).
+ACTUAL_POSE_MAX_FAILURES = 3
 MOVE_SPEED_DPS = 90
 LOST_HOME_TIMEOUT_MS = 750
+#: When frames stop arriving (Wi-Fi loss, late or failed inference) nothing
+#: says the person left, so hold the head this long before going home.
+TRANSPORT_LOST_HOME_TIMEOUT_MS = 3_000
 
 AttentionMode = Literal["acquire", "track", "hold", "recover"]
+PowerMode = Literal["active", "idle"]
 EffectKind = Literal["hold", "move"]
 FaceFollowOutcome = Literal[
     "target_selected",
@@ -116,8 +170,16 @@ def advance_attention(
     current_pose: HeadPose,
     detections: Sequence[AttentionDetection],
     observed_at_ms: int | None = None,
+    reference_pose: HeadPose | None = None,
+    lost_home_timeout_ms: int = LOST_HOME_TIMEOUT_MS,
 ) -> AttentionTransition:
-    """Advance the accepted controller using only the confirmed head pose."""
+    """Advance the accepted controller using only the confirmed head pose.
+
+    ``reference_pose`` is the head pose the frame was taken from. The target
+    offset in the image is relative to that pose, not to wherever the head
+    has moved since; adding it to ``current_pose`` would count the movement
+    made during capture and inference twice and overshoot.
+    """
     target = select_attention_target(detections)
     if target is not None:
         return _track_target(
@@ -126,13 +188,14 @@ def advance_attention(
             now_ms=now_ms,
             observed_at_ms=observed_at_ms if observed_at_ms is not None else now_ms,
             current_pose=current_pose,
+            reference_pose=reference_pose or current_pose,
         )
     if state.last_target_at_ms is None:
         return AttentionTransition(
             state=AttentionState(mode="acquire"),
             effect=AttentionEffect("hold"),
         )
-    if now_ms - state.last_target_at_ms >= LOST_HOME_TIMEOUT_MS:
+    if now_ms - state.last_target_at_ms >= lost_home_timeout_ms:
         return _recover_home(state, current_pose=current_pose)
     return AttentionTransition(
         state=AttentionState(
@@ -171,6 +234,7 @@ def _track_target(
     now_ms: int,
     observed_at_ms: int,
     current_pose: HeadPose,
+    reference_pose: HeadPose,
 ) -> AttentionTransition:
     del now_ms
     box = target.bounding_box
@@ -210,9 +274,9 @@ def _track_target(
         _correction(vertical_error, PITCH_GAIN_DEG, PITCH_DIRECTION)
     )
     pose = HeadPose(
-        yaw=_bounded_angle(current_pose.yaw + yaw_step, -90, 90),
+        yaw=_bounded_angle(reference_pose.yaw + yaw_step, -90, 90),
         pitch=_bounded_angle(
-            current_pose.pitch + pitch_step,
+            reference_pose.pitch + pitch_step,
             TRACKING_PITCH_MIN,
             85,
         ),
@@ -415,7 +479,13 @@ class FaceFollowDevice(Protocol):
 
 
 class FaceFollowCameraStream(Protocol):
-    async def acquire(self, *, fps: int, quality: int) -> dict[str, Any]: ...
+    async def acquire(
+        self,
+        *,
+        fps: int,
+        quality: int,
+        low_latency: bool = True,
+    ) -> dict[str, Any]: ...
 
     async def release(self) -> dict[str, Any]: ...
 
@@ -458,6 +528,9 @@ class FaceFollowHeadLane(Protocol):
     async def stop(self, lease_id: str | None = None) -> dict[str, Any]: ...
 
     def status(self, lease_id: str | None = None) -> dict[str, Any]: ...
+
+    # Optional: the device interpolator's current pose (no servo-bus I/O).
+    # async def motion_status(self, lease_id: str) -> dict[str, Any]: ...
 
 
 class FaceFollowService:
@@ -512,6 +585,16 @@ class FaceFollowService:
         self._last_observation_started_at: float | None = None
         self._errors: list[str] = []
         self._home_commanded = False
+        self._power_mode: PowerMode = "active"
+        self._power_since_ms = self._now_ms()
+        self._camera_fps: int | None = None
+        self._pose_history: deque[tuple[int, HeadPose]] = deque()
+        self._idle_hits: deque[int] = deque()
+        self._actual_pose_failures = 0
+        self._reference_counts = {"actual": 0, "commanded": 0}
+        self._idle_entries = 0
+        self._active_entries = 0
+        self._idle_total_ms = 0
 
     async def start(self) -> dict[str, Any]:
         async with self._lifecycle_lock:
@@ -533,8 +616,10 @@ class FaceFollowService:
                 await self._camera_stream.acquire(
                     fps=CAMERA_FPS,
                     quality=CAMERA_QUALITY,
+                    low_latency=True,
                 )
                 self._camera_acquired = True
+                self._camera_fps = CAMERA_FPS
                 lane_status = await self._head_lane.start(
                     rate_hz=COMMAND_RATE_HZ,
                     max_step_deg=MAX_STEP_DEG,
@@ -568,6 +653,11 @@ class FaceFollowService:
             self._observation_ticks_completed = 0
             self._last_observation_started_at = None
             self._errors = []
+            self._power_mode = "active"
+            self._power_since_ms = self._now_ms()
+            self._idle_entries = 0
+            self._active_entries = 0
+            self._idle_total_ms = 0
             self._generation += 1
             generation = self._generation
             self._stop_event.clear()
@@ -629,10 +719,32 @@ class FaceFollowService:
                 self._record_error("camera_release_failed")
             finally:
                 self._camera_acquired = False
+                self._camera_fps = None
 
+        if self._power_mode == "idle":
+            self._idle_total_ms += max(0, self._now_ms() - self._power_since_ms)
+        self._power_mode = "active"
         self._detector = None
         self._phase = "stopped"
         return self.status()
+
+    @property
+    def phase(self) -> str:
+        """``stopped`` / ``starting`` / ``running`` / ``stopping``."""
+        return self._phase
+
+    @property
+    def target_visible(self) -> bool:
+        """Whether a head or face was seen within the last moment.
+
+        True while tracking and during the short ``hold`` that bridges a
+        missed frame; a cheap read for callers that poll often.
+        """
+        return self._phase == "running" and self._state.mode in ("track", "hold")
+
+    @property
+    def power_mode(self) -> PowerMode:
+        return self._power_mode
 
     def status(self) -> dict[str, Any]:
         lane_status = (
@@ -680,11 +792,40 @@ class FaceFollowService:
                 "tracking_pitch_min": TRACKING_PITCH_MIN,
                 "auto_sleep_changed": False,
             },
+            "power": self._power_status(),
+            "reference_pose": dict(self._reference_counts),
             "errors": list(self._errors),
         }
 
+    def _power_status(self) -> dict[str, Any]:
+        now_ms = self._now_ms()
+        idle_total = self._idle_total_ms
+        if self._phase != "stopped" and self._power_mode == "idle":
+            idle_total += max(0, now_ms - self._power_since_ms)
+        return {
+            "mode": self._power_mode,
+            "since_ms": max(0, now_ms - self._power_since_ms)
+            if self._phase != "stopped"
+            else None,
+            "camera_fps": self._camera_fps,
+            "idle_entries": self._idle_entries,
+            "active_entries": self._active_entries,
+            "idle_total_ms": idle_total,
+            "idle_after_ms": IDLE_AFTER_MS,
+            "idle_camera_fps": IDLE_CAMERA_FPS,
+            "active_camera_fps": CAMERA_FPS,
+        }
+
+    def _interval_s(self) -> float:
+        interval_ms = (
+            IDLE_OBSERVATION_INTERVAL_MS
+            if self._power_mode == "idle"
+            else OBSERVATION_INTERVAL_MS
+        )
+        return interval_ms / 1_000
+
     async def _run_loop(self, generation: int) -> None:
-        interval_s = OBSERVATION_INTERVAL_MS / 1_000
+        interval_s = self._interval_s()
         deadline = self._now() + interval_s
         try:
             while self._is_current(generation):
@@ -702,6 +843,7 @@ class FaceFollowService:
                 except Exception:
                     if self._is_current(generation):
                         self._record_error("tick_failed")
+                interval_s = self._interval_s()
                 deadline += interval_s
                 while deadline <= self._now():
                     self._metrics.record_outcome(
@@ -746,11 +888,19 @@ class FaceFollowService:
             self._active_observation_ticks,
         )
         try:
+            if not self._camera_acquired:
+                await self._ensure_camera()
             self._camera_stream.touch()
+            heal = getattr(self._camera_stream, "heal_power_save", None)
+            if callable(heal):
+                try:
+                    await heal()
+                except Exception:
+                    self._record_error("power_save_heal_failed")
             wait_started = self._now()
             frame = await self._frames.wait_for_frame(
                 after_sequence=self._last_frame_sequence,
-                timeout_s=OBSERVATION_INTERVAL_MS / 1_000,
+                timeout_s=self._interval_s(),
             )
             self._metrics.add_stage(
                 "frame_wait_ms",
@@ -774,12 +924,18 @@ class FaceFollowService:
             detector = self._detector
             if detector is None:
                 raise RuntimeError("face follow detector is unavailable")
+            # Read where the head really is (the firmware interpolates every
+            # command with a spring, so it lags the commanded pose) while the
+            # frame is being analysed.
+            pose_read = self._start_actual_pose_read()
             inference_started = self._now()
             try:
                 detections = await detector.detect(frame.jpeg)
             except asyncio.CancelledError:
+                _cancel(pose_read)
                 raise
             except Exception:
+                _cancel(pose_read)
                 await self._advance_without_target(
                     "inference_error",
                     generation=generation,
@@ -789,6 +945,7 @@ class FaceFollowService:
                 "inference_ms",
                 (self._now() - inference_started) * 1_000,
             )
+            actual_pose = await self._finish_actual_pose_read(pose_read)
             if not self._is_current(generation):
                 return
             if not self._frame_is_fresh(frame):
@@ -798,15 +955,45 @@ class FaceFollowService:
                 )
                 return
 
+            if self._power_mode == "idle":
+                self._last_frame_sequence = frame.gateway_sequence
+                self._frames_processed += 1
+                if select_attention_target(detections) is None:
+                    self._metrics.record_outcome(
+                        "no_candidate" if not detections else "association_rejected",
+                        now_ms=self._now_ms(),
+                    )
+                    return
+                self._target_frames += 1
+                now_ms = self._now_ms()
+                hits = self._idle_hits
+                hits.append(now_ms)
+                while hits and now_ms - hits[0] > IDLE_WAKE_WINDOW_MS:
+                    hits.popleft()
+                if len(hits) >= IDLE_WAKE_HITS:
+                    hits.clear()
+                    await self._enter_active(generation)
+                return
+
             lease_id = self._require_lease()
             pose = self._refresh_lane_pose(lease_id)
             observed_at_ms = self._now_ms()
+            if actual_pose is not None:
+                reference = actual_pose
+                self._reference_counts["actual"] += 1
+            else:
+                reference = self._pose_at(
+                    _frame_received_monotonic_ms(frame),
+                    default=pose,
+                )
+                self._reference_counts["commanded"] += 1
             transition = advance_attention(
                 self._state,
                 now_ms=observed_at_ms,
                 observed_at_ms=observed_at_ms,
                 current_pose=pose,
                 detections=detections,
+                reference_pose=reference,
             )
             outcome: FaceFollowOutcome = (
                 "target_selected"
@@ -844,6 +1031,7 @@ class FaceFollowService:
                     "capture_to_command_ms",
                     self._now_ms() - _frame_received_monotonic_ms(frame),
                 )
+            await self._maybe_enter_idle(generation)
         finally:
             self._active_observation_ticks -= 1
             self._observation_ticks_completed += 1
@@ -860,7 +1048,7 @@ class FaceFollowService:
     ) -> None:
         now_ms = self._now_ms()
         self._metrics.record_outcome(outcome, now_ms=now_ms)
-        if not self._is_current(generation):
+        if not self._is_current(generation) or self._power_mode == "idle":
             return
         lease_id = self._require_lease()
         transition = advance_attention(
@@ -868,15 +1056,178 @@ class FaceFollowService:
             now_ms=now_ms,
             current_pose=self._refresh_lane_pose(lease_id),
             detections=[],
+            lost_home_timeout_ms=TRANSPORT_LOST_HOME_TIMEOUT_MS,
         )
         self._state = transition.state
         if self._is_current(generation):
             await self._apply_effect(transition.effect, lease_id)
+            await self._maybe_enter_idle(generation)
+
+    # --- power modes ------------------------------------------------------
+
+    async def _maybe_enter_idle(self, generation: int) -> None:
+        """Go idle once nobody was seen for a while and the head is home."""
+        if self._power_mode != "active" or not self._is_current(generation):
+            return
+        now_ms = self._now_ms()
+        last_seen = self._state.last_target_at_ms
+        presence_ms = (
+            self._power_since_ms
+            if last_seen is None
+            else max(last_seen, self._power_since_ms)
+        )
+        if now_ms - presence_ms < IDLE_AFTER_MS:
+            return
+        if self._state.mode not in ("acquire", "recover") or self._pending_target:
+            return
+        if self._lane_status is not None:
+            try:
+                if _confirmed_pose(self._lane_status) != HeadPose(HOME_YAW, HOME_PITCH):
+                    return  # still on the way home
+            except RuntimeError:
+                return
+        await self._enter_idle()
+
+    async def _enter_idle(self) -> None:
+        lease_id = self._lease_id
+        if lease_id is not None:
+            try:
+                self._lane_status = await self._head_lane.stop(lease_id)
+            except Exception:
+                self._record_error("lane_stop_failed")
+            finally:
+                self._lease_id = None
+                self._lane_started = False
+                self._pending_target = False
+        self._power_mode = "idle"
+        self._power_since_ms = self._now_ms()
+        self._idle_entries += 1
+        self._idle_hits.clear()
+        self._state = AttentionState()
+        await self._switch_camera()
+
+    async def _enter_active(self, generation: int) -> None:
+        try:
+            lane_status = await self._head_lane.start(
+                rate_hz=COMMAND_RATE_HZ,
+                max_step_deg=MAX_STEP_DEG,
+                max_pending_age_ms=MAX_PENDING_AGE_MS,
+                speed_dps=MOVE_SPEED_DPS,
+            )
+        except Exception:
+            self._record_error("wake_lane_start_failed")
+            return
+        lease_id = lane_status.get("lease_id")
+        if not isinstance(lease_id, str) or not lease_id:
+            self._record_error("wake_lane_start_failed")
+            try:
+                await self._head_lane.stop()
+            except Exception:
+                self._record_error("lane_stop_failed")
+            return
+        self._lease_id = lease_id
+        self._lane_started = True
+        self._lane_status = lane_status
+        self._pending_target = False
+        self._idle_total_ms += max(0, self._now_ms() - self._power_since_ms)
+        self._power_mode = "active"
+        self._power_since_ms = self._now_ms()
+        self._active_entries += 1
+        self._state = AttentionState()
+        if self._is_current(generation):
+            await self._switch_camera()
+
+    async def _switch_camera(self) -> None:
+        """Restart the camera stream with the current mode's rate."""
+        if self._camera_acquired:
+            try:
+                await self._camera_stream.release()
+            except Exception:
+                self._record_error("camera_release_failed")
+            finally:
+                self._camera_acquired = False
+                self._camera_fps = None
+        await self._ensure_camera()
+
+    async def _ensure_camera(self) -> None:
+        idle = self._power_mode == "idle"
+        fps = IDLE_CAMERA_FPS if idle else CAMERA_FPS
+        try:
+            await self._camera_stream.acquire(
+                fps=fps,
+                quality=CAMERA_QUALITY,
+                low_latency=not idle,
+            )
+        except Exception:
+            self._record_error("camera_acquire_failed")
+            return
+        self._camera_acquired = True
+        self._camera_fps = fps
 
     def _refresh_lane_pose(self, lease_id: str) -> HeadPose:
         self._lane_status = dict(self._head_lane.status(lease_id))
         self._pending_target = self._lane_status.get("pending_depth") == 1
-        return _confirmed_pose(self._lane_status)
+        pose = _confirmed_pose(self._lane_status)
+        self._remember_pose(pose)
+        return pose
+
+    def _start_actual_pose_read(self) -> asyncio.Task[HeadPose | None] | None:
+        if (
+            self._power_mode != "active"
+            or self._lease_id is None
+            or self._actual_pose_failures >= ACTUAL_POSE_MAX_FAILURES
+        ):
+            return None
+        reader = getattr(self._head_lane, "motion_status", None)
+        if not callable(reader):
+            return None
+        return asyncio.create_task(self._read_actual_pose(reader, self._lease_id))
+
+    async def _read_actual_pose(
+        self,
+        reader: Callable[[str], Awaitable[Mapping[str, Any]]],
+        lease_id: str,
+    ) -> HeadPose | None:
+        try:
+            payload = await reader(lease_id)
+            pose = HeadPose(int(payload["yaw"]), int(payload["pitch"]))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._actual_pose_failures += 1
+            return None
+        self._actual_pose_failures = 0
+        return pose
+
+    async def _finish_actual_pose_read(
+        self,
+        task: asyncio.Task[HeadPose | None] | None,
+    ) -> HeadPose | None:
+        if task is None:
+            return None
+        try:
+            return await task
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+
+    def _remember_pose(self, pose: HeadPose) -> None:
+        now_ms = self._now_ms()
+        history = self._pose_history
+        if not history or history[-1][1] != pose:
+            history.append((now_ms, pose))
+        while len(history) > 1 and now_ms - history[1][0] > POSE_HISTORY_MS:
+            history.popleft()
+
+    def _pose_at(self, at_ms: int, *, default: HeadPose) -> HeadPose:
+        """The confirmed pose in effect at ``at_ms`` (latest at or before it)."""
+        found: HeadPose | None = None
+        for recorded_ms, pose in self._pose_history:
+            if recorded_ms > at_ms:
+                break
+            found = pose
+        return found or default
 
     async def _apply_effect(
         self,
@@ -899,6 +1250,10 @@ class FaceFollowService:
         )
         self._lane_status = dict(self._head_lane.status(lease_id))
         self._pending_target = self._lane_status.get("pending_depth") == 1
+        try:
+            self._remember_pose(_confirmed_pose(self._lane_status))
+        except RuntimeError:
+            pass
         return True
 
     async def _move_head(self, pose: HeadPose) -> None:
@@ -935,10 +1290,13 @@ class FaceFollowService:
         if received_at is None:
             return False
         age_ms = self._now_ms() - received_at
+        max_age_ms = (
+            IDLE_MAX_FRAME_AGE_MS if self._power_mode == "idle" else MAX_FRAME_AGE_MS
+        )
         return (
             frame.gateway_sequence
             > (-1 if self._last_frame_sequence is None else self._last_frame_sequence)
-            and 0 <= age_ms <= MAX_FRAME_AGE_MS
+            and 0 <= age_ms <= max_age_ms
         )
 
     def _is_current(self, generation: int) -> bool:
@@ -954,6 +1312,11 @@ class FaceFollowService:
 
     def _now_ms(self) -> int:
         return int(self._now() * 1_000)
+
+
+def _cancel(task: asyncio.Task[Any] | None) -> None:
+    if task is not None:
+        task.cancel()
 
 
 def _confirmed_pose(status: Mapping[str, Any]) -> HeadPose:

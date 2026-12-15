@@ -1,15 +1,29 @@
-"""Refcounted WiFi power-save leases for high-rate gateway streams."""
+"""Refcounted WiFi power-save leases for gateway streams.
+
+A lease asks for one of two modes:
+
+* ``none`` (default) -- radio always on, for high-rate low-latency streams;
+* ``min_modem`` -- the radio dozes between DTIM beacons. Slow background
+  streams use it: the firmware's own idle mode (``max_modem``) sleeps for
+  several beacon intervals, and camera datagrams then arrive incomplete.
+
+The device runs the strongest mode any holder asks for (``none`` beats
+``min_modem``); when the last holder leaves, the mode seen before the first
+lease is restored.
+"""
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 from typing import Any, Optional
 
 WIFI_PS_STREAM_MODE = "none"
 WIFI_PS_IDLE_MODE = "min_modem"
+WIFI_PS_SCAN_MODE = "min_modem"
+_LEASE_MODES = (WIFI_PS_STREAM_MODE, WIFI_PS_SCAN_MODE)
 _WIFI_SET_POWER_SAVE = "self.wifi.set_power_save"
 
 logger = logging.getLogger(__name__)
@@ -21,6 +35,15 @@ class _PowerSaveState:
     ref_count: int = 0
     previous: str | None = None
     apply_result: dict[str, Any] | None = None
+    #: Holders per requested mode.
+    modes: dict[str, int] = field(default_factory=dict)
+    applied_mode: str | None = None
+
+    def effective_mode(self) -> str | None:
+        for mode in _LEASE_MODES:
+            if self.modes.get(mode, 0) > 0:
+                return mode
+        return None
 
 
 _lock: asyncio.Lock | None = None
@@ -49,8 +72,13 @@ def _remember_previous(
         state.previous = previous
 
 
-async def acquire_wifi_power_save(client: Any) -> dict[str, Any]:
-    """Acquire stream-mode WiFi power save, forcing PS=none on first holder."""
+async def acquire_wifi_power_save(
+    client: Any,
+    mode: str = WIFI_PS_STREAM_MODE,
+) -> dict[str, Any]:
+    """Acquire a WiFi power-save lease (``none`` by default)."""
+    if mode not in _LEASE_MODES:
+        raise ValueError(f"unsupported WiFi power-save lease mode: {mode}")
     async with _get_lock():
         key = _state_key(client)
         state = _states.get(key)
@@ -59,20 +87,16 @@ async def acquire_wifi_power_save(client: Any) -> dict[str, Any]:
             _states[key] = state
 
         state.ref_count += 1
-        if state.ref_count == 1:
-            result = await _set_power_save(client, WIFI_PS_STREAM_MODE)
-            state.apply_result = result
-            _remember_previous(state, result)
-            return result
+        state.modes[mode] = state.modes.get(mode, 0) + 1
+        effective = state.effective_mode()
+        if state.ref_count == 1 or effective != state.applied_mode:
+            return await _apply(state, effective)
 
         if not (
             isinstance(state.apply_result, dict)
             and state.apply_result.get("ok")
         ):
-            result = await _set_power_save(client, WIFI_PS_STREAM_MODE)
-            state.apply_result = result
-            _remember_previous(state, result)
-            return result
+            return await _apply(state, effective)
 
         return {
             **state.apply_result,
@@ -81,19 +105,29 @@ async def acquire_wifi_power_save(client: Any) -> dict[str, Any]:
         }
 
 
+async def _apply(state: _PowerSaveState, mode: str | None) -> dict[str, Any]:
+    target = mode or WIFI_PS_STREAM_MODE
+    result = await _set_power_save(state.client, target)
+    state.apply_result = result
+    state.applied_mode = target
+    _remember_previous(state, result)
+    return result
+
+
 async def reapply_wifi_power_save(client: Any) -> dict[str, Any]:
-    """Re-send PS=none after a device reconnect if the active lease failed."""
+    """Re-send the leased mode after a device reconnect if the lease failed."""
     async with _get_lock():
-        result = await _set_power_save(client, WIFI_PS_STREAM_MODE)
         state = _states.get(_state_key(client))
         if state is not None and state.ref_count > 0:
-            state.apply_result = result
-            _remember_previous(state, result)
-        return result
+            return await _apply(state, state.effective_mode())
+        return await _set_power_save(client, WIFI_PS_STREAM_MODE)
 
 
-async def release_wifi_power_save(client: Any) -> dict[str, Any]:
-    """Release a stream-mode lease, restoring the saved mode on last holder."""
+async def release_wifi_power_save(
+    client: Any,
+    mode: str = WIFI_PS_STREAM_MODE,
+) -> dict[str, Any]:
+    """Release a lease; restore the saved mode when the last holder leaves."""
     async with _get_lock():
         key = _state_key(client)
         state = _states.get(key)
@@ -106,13 +140,19 @@ async def release_wifi_power_save(client: Any) -> dict[str, Any]:
             }
 
         state.ref_count -= 1
+        if state.modes.get(mode, 0) > 0:
+            state.modes[mode] -= 1
         if state.ref_count > 0:
+            effective = state.effective_mode()
+            if effective is not None and effective != state.applied_mode:
+                result = await _apply(state, effective)
+                return {**result, "ref_count": state.ref_count}
             return {
                 "ok": True,
                 "skipped": True,
                 "ref_count": state.ref_count,
                 "previous": state.previous,
-                "current": WIFI_PS_STREAM_MODE,
+                "current": state.applied_mode or WIFI_PS_STREAM_MODE,
             }
 
         restore_mode = state.previous or WIFI_PS_IDLE_MODE

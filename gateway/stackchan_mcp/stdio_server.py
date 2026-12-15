@@ -944,6 +944,44 @@ async def _handle_beat_clip_save(arguments: dict[str, Any]) -> list[TextContent]
     return _follow_pose_text({"ok": True, **result})
 
 
+MUSIC_TOOLS = frozenset({"music_play", "music_control", "music_now_playing"})
+
+
+async def _handle_music_tool(
+    name: str, arguments: dict[str, Any]
+) -> list[TextContent]:
+    """Run a Pear Desktop (YouTube Music) command; errors come back as text."""
+    from .music import MusicError, get_music_client
+
+    client = get_music_client()
+    try:
+        if name == "music_play":
+            query = arguments.get("query")
+            video_id = arguments.get("video_id")
+            if query is not None and not isinstance(query, str):
+                return _follow_pose_error("query must be a string")
+            if video_id is not None and not isinstance(video_id, str):
+                return _follow_pose_error("video_id must be a string")
+            result = await client.play(query=query or None, video_id=video_id or None)
+        elif name == "music_control":
+            action = arguments.get("action")
+            if not isinstance(action, str):
+                return _follow_pose_error("action is required")
+            volume = arguments.get("volume")
+            if volume is not None and (
+                isinstance(volume, bool) or not isinstance(volume, (int, float))
+            ):
+                return _follow_pose_error("volume must be a number 0-100")
+            result = await client.control(
+                action, None if volume is None else int(volume)
+            )
+        else:
+            result = await client.now_playing()
+    except MusicError as exc:
+        return _follow_pose_error(str(exc))
+    return _follow_pose_text({"ok": True, **result})
+
+
 async def _dispatch_mcp_tool(
     name: str,
     arguments: dict[str, Any],
@@ -1156,6 +1194,26 @@ async def _dispatch_mcp_tool(
         from .voice import stop_voice_mode
 
         return _follow_pose_text({"ok": True, **(await stop_voice_mode())})
+
+    if name == "autonomy_start":
+        from .autonomy import start_autonomy, stop_autonomy
+
+        if arguments.get("restart"):
+            await stop_autonomy()
+        return _follow_pose_text({"ok": True, **(await start_autonomy(gateway))})
+
+    if name == "autonomy_stop":
+        from .autonomy import stop_autonomy
+
+        return _follow_pose_text({"ok": True, **(await stop_autonomy())})
+
+    if name == "autonomy_status":
+        from .autonomy import get_autonomy_status
+
+        return _follow_pose_text({"ok": True, **get_autonomy_status()})
+
+    if name in MUSIC_TOOLS:
+        return await _handle_music_tool(name, arguments)
 
     if name == "voice_mode_status":
         from .voice import get_voice_mode_status
@@ -1487,6 +1545,13 @@ async def _dispatch_mcp_tool(
             )
         ]
 
+    if name == "take_photo":
+        streamed = await _photo_from_camera_stream(
+            gateway, str(arguments.get("question") or ""), device_id
+        )
+        if streamed is not None:
+            return streamed
+
     esp32_name, esp32_args = tool_map[name]
     # device_id was stripped above; route to the selected (or default) device.
     result, error = await gateway.esp32.call_tool(
@@ -1524,6 +1589,57 @@ async def _dispatch_mcp_tool(
 #: camera JPEGs are a few KB, so this cap only guards against
 #: pathological captures.
 _PHOTO_INLINE_MAX_BYTES = 200 * 1024
+
+
+#: How long take_photo waits for a frame newer than the one already held.
+_STREAM_PHOTO_WAIT_S = 1.5
+
+
+async def _photo_from_camera_stream(
+    gateway: Any, question: str, device_id: str | None
+) -> list[TextContent | ImageContent] | None:
+    """take_photo while the camera stream runs (face follow keeps it on).
+
+    The firmware refuses a single capture while its stream is running, so
+    the photo is the next streamed frame instead (or the latest one, if no
+    newer frame arrives in time). Returns None when no stream is running,
+    and take_photo asks the device as usual.
+    """
+    import time
+
+    from .capture_server import CAPTURE_DIR
+
+    esp32 = gateway.esp32
+    stream = getattr(esp32, "camera_stream", None)
+    frames = getattr(esp32, "camera_frames", None)
+    if stream is None or frames is None or not stream.status().get("physical_running"):
+        return None
+    stream.touch()
+    latest = await frames.wait_for_frame(after_sequence=None, timeout_s=0)
+    newer = await frames.wait_for_frame(
+        after_sequence=latest.gateway_sequence if latest is not None else None,
+        timeout_s=_STREAM_PHOTO_WAIT_S,
+    )
+    frame = newer or latest
+    if frame is None or (device_id and frame.device_id != device_id):
+        return None
+    os.makedirs(CAPTURE_DIR, exist_ok=True)
+    image_path = os.path.join(CAPTURE_DIR, f"capture_{int(time.time() * 1000)}.jpg")
+    with open(image_path, "wb") as f:
+        f.write(frame.jpeg)
+    logger.info(
+        "Captured photo from the camera stream: %s (%dx%d, %d bytes), question: %s",
+        image_path, frame.width, frame.height, len(frame.jpeg), question,
+    )
+    receipt = json.dumps({
+        "image_path": image_path,
+        "size_bytes": len(frame.jpeg),
+        "question": question,
+        "source": "camera_stream",
+        "width": frame.width,
+        "height": frame.height,
+    })
+    return _photo_contents(receipt)
 
 
 def _photo_contents(result_text: str) -> list[TextContent | ImageContent]:
@@ -1599,6 +1715,12 @@ DEVICE_ID_EXEMPT_TOOLS = frozenset(
         "beat_mode_update",
         "beat_meta_snapshot",
         "beat_clip_save",
+        "autonomy_start",
+        "autonomy_stop",
+        "autonomy_status",
+        "music_play",
+        "music_control",
+        "music_now_playing",
     }
 )
 
@@ -1700,7 +1822,8 @@ def create_server(notify_config: NotifyConfig | None = None) -> StackChanServer:
                 name="take_photo",
                 description=(
                     "Take a photo with the robot's camera and ask a question about it. "
-                    "The device captures an image and returns an AI-generated description."
+                    "Returns the photo as an image together with its file path. While the "
+                    "camera stream runs (face follow), the photo is the next streamed frame."
                 ),
                 inputSchema={
                     "type": "object",
@@ -3254,6 +3377,118 @@ def create_server(notify_config: NotifyConfig | None = None) -> StackChanServer:
                         },
                     },
                 },
+            ),
+            Tool(
+                name="autonomy_start",
+                description=(
+                    "Start autonomy: the gateway keeps face follow running "
+                    "(when STACKCHAN_FACE_FOLLOW_MODEL is set) so the robot "
+                    "turns to faces it sees, greets a person who shows up "
+                    "after nobody was around, and talks unprompted every few "
+                    "minutes. Speech goes through STACKCHAN_VOICE_HOOK_URL as "
+                    "{\"type\": \"autonomous_speech\"} when a hook is set, "
+                    "otherwise a built-in phrase is spoken. Settings come from "
+                    "STACKCHAN_AUTONOMY_* environment variables."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "restart": {
+                            "type": "boolean",
+                            "description": "Stop active autonomy first, to re-read settings.",
+                        },
+                    },
+                },
+            ),
+            Tool(
+                name="autonomy_stop",
+                description="Stop autonomy, and the face follow it started.",
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            Tool(
+                name="autonomy_status",
+                description=(
+                    "Return autonomy state: face follow supervision, whether "
+                    "someone is in view, greeting/chatter counters, the next "
+                    "unprompted talk, and recent events."
+                ),
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            Tool(
+                name="music_play",
+                description=(
+                    "Play a song on YouTube Music through Pear Desktop on the "
+                    "PC (its API Server plugin must be on; sound comes from "
+                    "the PC's speakers, not the robot). Give query (e.g. "
+                    "'artist song title') to search songs and play the top "
+                    "hit now, or video_id to play that video. With neither, "
+                    "resumes playback. Returns the title and subtitle "
+                    "(artist, album, length) of what was started; say them "
+                    "back so a misheard request is easy to correct. Server "
+                    "URL: STACKCHAN_MUSIC_URL (default "
+                    "http://127.0.0.1:26538)."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search words, e.g. 'YOASOBI アイドル'.",
+                        },
+                        "video_id": {
+                            "type": "string",
+                            "description": "YouTube video id to play instead of searching.",
+                        },
+                    },
+                },
+            ),
+            Tool(
+                name="music_control",
+                description=(
+                    "Control YouTube Music playback in Pear Desktop: pause, "
+                    "resume, toggle, next, previous (the song before, not a "
+                    "restart of this one), mute (toggles), or volume (needs "
+                    "volume 0-100, the player's volume slider)."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "pause",
+                                "resume",
+                                "toggle",
+                                "next",
+                                "previous",
+                                "mute",
+                                "volume",
+                            ],
+                        },
+                        "volume": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 100,
+                            "description": "Player volume for action 'volume'.",
+                        },
+                    },
+                    "required": ["action"],
+                },
+            ),
+            Tool(
+                name="music_now_playing",
+                description=(
+                    "Return the song playing in Pear Desktop (title, artist, "
+                    "album, videoId, isPaused, elapsedSeconds, songDuration, "
+                    "url), player_volume and muted. player_volume is the "
+                    "player's own level, which reads lower than the slider "
+                    "value music_control sets (slider 60 reads about 29); "
+                    "100 reads 100. videoId can be the music video of the "
+                    "song music_play queued, when YouTube Music plays videos. "
+                    "isPaused can stay true while a song plays after the queue "
+                    "ran out and was replayed; elapsedSeconds still advances."
+                ),
+                inputSchema={"type": "object", "properties": {}},
             ),
             Tool(
                 name="voice_mode_stop",

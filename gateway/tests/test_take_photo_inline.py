@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import json
+from pathlib import Path
 
 import pytest
 
@@ -189,3 +190,90 @@ async def test_dispatch_other_tools_stay_text_only(capture_dir):
     out = await _dispatch_mcp_tool("i2c_scan", {}, gateway)
 
     assert [type(c) for c in out] == [TextContent]
+
+
+class _FakeStream:
+    def __init__(self, running: bool):
+        self.running = running
+        self.touched = 0
+
+    def status(self):
+        return {"physical_running": self.running}
+
+    def touch(self):
+        self.touched += 1
+
+
+def _frame(sequence: int, device_id: str = "dev-1"):
+    from stackchan_mcp.camera_stream import CameraFrame
+
+    return CameraFrame(
+        sequence=sequence,
+        device_id=device_id,
+        captured_at_ms=sequence,
+        encoded_at_ms=sequence,
+        received_at_ms=sequence,
+        width=320,
+        height=240,
+        quality=40,
+        jpeg=_FAKE_JPEG,
+    )
+
+
+async def _streaming_gateway(running: bool, frames: list):
+    from stackchan_mcp.camera_stream import LatestCameraFrameStore
+
+    gateway = _FakeGateway(json.dumps({"error": "device asked"}))
+    gateway.esp32.camera_stream = _FakeStream(running)
+    gateway.esp32.camera_frames = LatestCameraFrameStore()
+    for frame in frames:
+        await gateway.esp32.camera_frames.publish(frame)
+    return gateway
+
+
+@pytest.mark.asyncio
+async def test_take_photo_uses_the_stream_while_it_runs(capture_dir, monkeypatch):
+    import stackchan_mcp.stdio_server as stdio_server
+
+    monkeypatch.setattr(stdio_server, "_STREAM_PHOTO_WAIT_S", 0.01)
+    gateway = await _streaming_gateway(True, [_frame(1)])
+
+    out = await _dispatch_mcp_tool("take_photo", {"question": "何が見える？"}, gateway)
+
+    assert gateway.esp32.calls == []  # the firmware refuses while streaming
+    assert gateway.esp32.camera_stream.touched == 1
+    assert [type(c) for c in out] == [TextContent, ImageContent]
+    receipt = json.loads(out[0].text)
+    assert receipt["source"] == "camera_stream"
+    assert receipt["question"] == "何が見える？"
+    assert Path(receipt["image_path"]).read_bytes() == _FAKE_JPEG
+    assert base64.b64decode(out[1].data) == _FAKE_JPEG
+
+
+@pytest.mark.asyncio
+async def test_take_photo_waits_for_a_newer_frame(capture_dir):
+    import asyncio
+
+    gateway = await _streaming_gateway(True, [_frame(1)])
+    from dataclasses import replace
+
+    newer = replace(_frame(2), jpeg=_FAKE_JPEG + b"new")
+
+    async def publish_later():
+        await asyncio.sleep(0.05)
+        await gateway.esp32.camera_frames.publish(newer)
+
+    task = asyncio.create_task(publish_later())
+    out = await _dispatch_mcp_tool("take_photo", {"question": "q"}, gateway)
+    await task
+
+    assert base64.b64decode(out[1].data) == _FAKE_JPEG + b"new"
+
+
+@pytest.mark.asyncio
+async def test_take_photo_asks_the_device_when_no_stream_runs(capture_dir):
+    gateway = await _streaming_gateway(False, [_frame(1)])
+
+    await _dispatch_mcp_tool("take_photo", {"question": "q"}, gateway)
+
+    assert gateway.esp32.calls[0][0] == "self.camera.take_photo"

@@ -7,8 +7,11 @@ import pytest
 from stackchan_mcp.face_follow_detector import (
     AttentionDetection,
     BoundingBox,
+    PINTO_441_PROFILE,
     PintoFaceDetector,
     create_pinto_preprocessor,
+    profile_for_model,
+    select_providers,
     parse_pinto_detections,
     select_attention_target,
 )
@@ -165,7 +168,12 @@ async def test_pinto_detector_reports_raw_classes_rejected_by_thresholds() -> No
     detections = await detector.detect(b"jpeg")
 
     assert detections == []
-    assert detector.status() == {
+    status = detector.status()
+    assert status.pop("preprocess_ms")["count"] == 1
+    assert status.pop("run_ms")["count"] == 1
+    assert status == {
+        "model": "pinto-441-yolox",
+        "provider": "CPUExecutionProvider",
         "frames": 1,
         "candidate_frames": 0,
         "no_candidate_frames": 1,
@@ -194,3 +202,109 @@ def test_pinto_preprocessor_produces_bgr_nchw_float_tensor() -> None:
     assert tensor.shape == (1, 3, 256, 320)
     assert tensor.dtype == np.float32
     assert tensor[0, :, 0, 0].tolist() == [30.0, 20.0, 10.0]
+
+
+def test_profile_for_original_441_model() -> None:
+    assert profile_for_model(
+        "/m/yolox_s_body_head_hand_face_dist_0189_0.4952_post_1x3x256x320.onnx",
+        [1, 3, 256, 320],
+    ) == PINTO_441_PROFILE
+
+
+def test_profile_for_dynamic_wholebody_model_uses_name_size() -> None:
+    profile = profile_for_model(
+        "C:/m/yolov9_s_wholebody34_post_0100_1x3x640x640.onnx",
+        [1, 3, "H", "W"],
+    )
+    assert (profile.head_class_id, profile.face_class_id) == (7, 16)
+    assert (profile.input_width, profile.input_height) == (640, 640)
+    assert profile.resize_input is False
+
+
+def test_profile_for_fixed_wholebody_model_resizes() -> None:
+    profile = profile_for_model("yolov9_n_wholebody25_post_0100_1x3x480x640.onnx", [1, 3, 480, 640])
+    assert (profile.input_width, profile.input_height) == (640, 480)
+    assert profile.resize_input is True
+
+
+@pytest.mark.asyncio
+async def test_wholebody_detector_maps_classes_and_coordinates() -> None:
+    profile = profile_for_model("yolov9_s_wholebody34_post_0100_1x3x640x640.onnx", [1, 3, "H", "W"])
+
+    class Output:
+        shape = (3, 7)
+
+        def reshape(self, *_shape: int) -> "Output":
+            return self
+
+        def tolist(self) -> list[float]:
+            return [
+                *_row(1, 0.9, 0, 0, 640, 640),  # adult, not a target
+                *_row(7, 0.84, 160, 160, 320, 320),
+                *_row(16, 0.30, 0, 0, 64, 64),  # face below threshold
+            ]
+
+    class Session:
+        def run(self, _names: list[str], _feeds: dict[str, object]) -> list[Output]:
+            return [Output()]
+
+    detector = PintoFaceDetector(
+        session=Session(),
+        input_name="input_bgr",
+        output_name="batchno_classid_score_x1y1x2y2",
+        preprocess=lambda _jpeg: object(),
+        profile=profile,
+    )
+
+    detections = await detector.detect(b"jpeg")
+
+    assert [(d.label, d.bounding_box) for d in detections] == [
+        ("head", BoundingBox(0.25, 0.25, 0.5, 0.5))
+    ]
+    assert detector.status()["model"] == "pinto-yolo-wholebody"
+    assert detector.status()["last_no_candidate_max_confidence_pct"] == {"head": None, "face": None}
+
+
+def test_pinto_preprocessor_can_keep_native_size() -> None:
+    pytest.importorskip("numpy")
+    image_module = pytest.importorskip("PIL.Image")
+    from io import BytesIO
+
+    encoded = BytesIO()
+    image_module.new("RGB", (32, 24), (10, 20, 30)).save(encoded, format="PNG")
+
+    tensor = create_pinto_preprocessor(None)(encoded.getvalue())
+
+    assert tensor.shape == (1, 3, 24, 32)
+
+
+class _FakeOrt:
+    def __init__(self, providers: list[str]) -> None:
+        self.providers = providers
+        self.preloaded = False
+
+    def get_available_providers(self) -> list[str]:
+        return self.providers
+
+    def preload_dlls(self) -> None:
+        self.preloaded = True
+
+
+def test_select_providers_prefers_cuda_when_installed() -> None:
+    ort = _FakeOrt(["CUDAExecutionProvider", "CPUExecutionProvider"])
+    assert select_providers(ort, "") == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert ort.preloaded is True
+
+
+def test_select_providers_cpu_build_and_forced_cpu() -> None:
+    assert select_providers(_FakeOrt(["CPUExecutionProvider"]), "auto") == ["CPUExecutionProvider"]
+    gpu = _FakeOrt(["CUDAExecutionProvider", "CPUExecutionProvider"])
+    assert select_providers(gpu, "cpu") == ["CPUExecutionProvider"]
+    assert gpu.preloaded is False
+
+
+def test_select_providers_rejects_missing_cuda_and_bad_values() -> None:
+    with pytest.raises(RuntimeError, match="face-follow-cuda"):
+        select_providers(_FakeOrt(["CPUExecutionProvider"]), "cuda")
+    with pytest.raises(RuntimeError, match="auto, cpu or cuda"):
+        select_providers(_FakeOrt([]), "tpu")

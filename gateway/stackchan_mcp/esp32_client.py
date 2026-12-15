@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import secrets
+import socket
 import time
 import uuid
 from typing import Any, Literal
@@ -1070,6 +1071,7 @@ class ESP32Manager:
             self._server = None
             raise
         self._camera_datagram_endpoint = endpoint
+        _enlarge_receive_buffer(transport.get_extra_info("socket"))
         sockname = transport.get_extra_info("sockname")
         self._camera_datagram_port = int(sockname[1])
 
@@ -2242,3 +2244,23 @@ class ESP32Manager:
             "tools_count": len(conn.tools),
             "tools": [t.get("name", "") for t in conn.tools],
         }
+
+
+#: A 320x240 camera frame arrives as a burst of ~8 datagrams of 1.2 KB. The
+#: Windows default UDP receive buffer is small, so a short stall of the event
+#: loop (GIL held by inference pre-processing, JSON, audio) dropped chunks and
+#: broke whole frames. 1 MB holds a few seconds of frames.
+CAMERA_DATAGRAM_RECEIVE_BUFFER_BYTES = 1 << 20
+
+
+def _enlarge_receive_buffer(sock: Any) -> None:
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(
+            socket.SOL_SOCKET,
+            socket.SO_RCVBUF,
+            CAMERA_DATAGRAM_RECEIVE_BUFFER_BYTES,
+        )
+    except (OSError, AttributeError) as exc:
+        logger.debug("camera datagram receive buffer not enlarged: %s", exc)

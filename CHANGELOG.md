@@ -32,6 +32,14 @@ documented-only.
 
 ### Gateway (voice)
 
+- Add a microphone relay for realtime voice agents: the HTTP daemon's
+  WebSocket `/voice/relay` streams the device microphone as 16 kHz PCM with
+  `speaking` events while a client is connected (one client at a time, same
+  token and Host/Origin checks as `/mcp`). Voice mode pauses and autonomous
+  speech stays quiet meanwhile. With `?mode=commands` the relay sends no
+  audio; voice mode keeps listening for the wake phrase and hands each
+  request to the client as a `voice_command` event instead of the hook, for
+  rooms where a speech-to-speech model's turn detection never ends a turn.
 - Add always-on voice mode (`voice_mode_start` / `voice_mode_stop` /
   `voice_mode_status`, or `STACKCHAN_VOICE_MODE=on` at startup). The gateway
   keeps the device microphone open and streams it to an STT engine. When the
@@ -72,8 +80,10 @@ documented-only.
   30 s, voice mode restarted it, and the "listening" cue played on each
   restart opened a speech-to-text stream about every 33 s, billed even in an
   empty room.
-- After the robot's name alone, the surprised face returns to idle when no
-  request follows within the follow-up window.
+- Voice mode no longer reacts on its own: it does not change the face when
+  the robot's name is heard ("surprised") or while a request is handled
+  ("thinking"). The face, words and moves are left to the agent behind the
+  voice hook.
 - `say` sends the first ~0.5 s of speech (8 frames) ahead of real time and
   then paces at the playback rate, keeping that cushion on the device.
   Pacing with no lead let any Wi-Fi delay empty the device's queue, and
@@ -97,21 +107,114 @@ documented-only.
   cannot be opened the robot speaks aloud as before. New extra:
   `tts-speaker` (miniaudio, already in `tts-irodori` / `tts-elevenlabs`).
 - Voice mode answers sooner and keeps a conversation going:
-  - When called it says a short acknowledgement at once (`うん！`,
-    `えっとね`; `STACKCHAN_VOICE_ACK_PHRASES`, `off` disables), synthesised
-    once at start so it plays without waiting for the engine.
+  - `STACKCHAN_VOICE_ACK_PHRASES` can list short acknowledgements said at
+    once when the robot is called, in turn, synthesised once at start so they
+    play without waiting for the engine. There are none by default: they do
+    not depend on what was said.
   - After it answers a request, the next utterance within
     `STACKCHAN_VOICE_CONVERSATION_S` (default 20, `0` disables) is a request
     without the robot's name. The acknowledgement alone does not open it.
   - Words the robot itself said in the last few seconds are ignored when
     the microphone hears them back (from a PC speaker, say), so it does not
     answer itself.
+  - While speech plays on a PC speaker, and for
+    `STACKCHAN_VOICE_ECHO_TAIL_MS` (default 200) after, the microphone audio
+    is replaced with silence before recognition. A Bluetooth speaker is still
+    playing when the device turns its microphone back on, and a misheard
+    echo (once heard as the robot's own name) cannot be caught by its text.
+    `voice_mode_status` counts the silenced frames in `muted_frames`.
   - `STACKCHAN_VOICE_ENDPOINT_MS` sets how long a pause ends an utterance
     (Soniox default 1000).
 - `say` calls on one device are spoken in the order they arrive, even when a
   later one finishes synthesising first. `say(pipelined=true)` skips the HTTP
   command queue, so a reply sent sentence by sentence has the next sentence
   synthesised while the previous one plays.
+
+### Gateway (autonomy)
+
+- Add autonomy (`autonomy_start` / `autonomy_stop` / `autonomy_status`, or
+  `STACKCHAN_AUTONOMY=on` at startup). The gateway keeps face follow running
+  while a device is connected (restarting it after a reconnect), greets a
+  face that shows up after nobody was seen for a while, and talks unprompted
+  every few minutes. Speech goes to the voice hook as
+  `{"type": "autonomous_speech", "reason", "prompt"}`; without a hook the
+  robot has no lines of its own and only follows faces. It stays quiet
+  while the robot talks and for 45 s after a conversation. Settings:
+  `STACKCHAN_AUTONOMY_*`.
+- `take_photo` works while the camera stream runs (face follow keeps it on
+  under autonomy). The firmware refuses a single capture during the stream,
+  so the photo is the next streamed frame, saved and returned like a
+  device capture with `"source": "camera_stream"`.
+- `FaceFollowService` exposes `phase` and `target_visible` for cheap polling.
+- Face follow accepts PINTO's YOLO Wholebody models (file names containing
+  `wholebody`, for example `yolov9_s_wholebody34_post_0100_1x3x640x640.onnx`):
+  head is class 7 and face class 16, boxes are read in the size named in the
+  file, and dynamic-input exports get camera frames at their own size. 441
+  YOLOX models work as before. Detector status adds `model`.
+- Face follow saves battery when nobody is around: after 20 s without a head
+  or face and with the head home, it releases the head lane and restarts the
+  camera at 2 fps without forcing device Wi-Fi out of power save; a head or
+  face switches it back. While tracking, the camera runs at 10 fps instead of
+  20, since inference consumed about 10 frames per second and the device
+  encoded the rest in software for nothing. Status adds `power`.
+- `camera_stream` acquisitions take `low_latency` (default true); false leaves
+  device Wi-Fi power save alone.
+- ONNX Runtime worker threads no longer spin between face-follow frames.
+- Add the `face-follow-cuda` extra: face follow on an NVIDIA GPU via
+  onnxruntime-gpu 1.26 (the last CUDA 12 line), sharing the CUDA 12 / cuDNN 9
+  wheels of `stt-faster-whisper-cuda`. About 20 ms per frame instead of about
+  90 ms on an RTX 4070. `STACKCHAN_FACE_FOLLOW_DEVICE` (`auto`/`cpu`/`cuda`)
+  picks the device; detector status adds `provider`, read after a warm-up run
+  so a failed cuDNN start reports the CPU it fell back to. The extra conflicts
+  with `face-follow`.
+- On Windows, every `site-packages/nvidia/*/bin` directory is added to the DLL
+  search path before GPU models load (shared by faster-whisper and face
+  follow); cuDNN loads sub-libraries by name and failed without it.
+- Idle face follow wakes on two detections within 4 s instead of one, and
+  its 2 fps scan holds a light Wi-Fi power-save lease (`min_modem`): under the
+  firmware's idle `max_modem` almost no camera frame arrived whole. Wi-Fi
+  leases now come in two strengths; the device runs the strongest one held.
+- Face follow streams JPEG quality 40 instead of 60. With voice mode streaming
+  microphone audio, only ~28% of quality-60 frames arrived whole; at 40 all
+  did (measured up to 15 fps), and each frame takes less radio time.
+- Face follow steers from where the head actually was: while a frame is
+  analysed it reads the firmware interpolator's current pose
+  (`get_head_angles` with `cached_motion_state`, no servo-bus I/O). The
+  firmware moves every command along a spring that needs ~0.2 s to settle and
+  face follow retargets every 0.1 s, so the commanded pose ran ahead of the
+  head and corrections were added on top of movement not yet made. Older
+  firmware falls back to the commanded pose at frame time. Status adds
+  `reference_pose` counts. With absolute targets the per-command step limit
+  rises from 4 to 8 degrees. Frames up to 260 ms old are used (was 180 ms,
+  which dropped about a third of them).
+- Face follow holds the head when frames stop arriving (Wi-Fi loss, stale
+  frames, failed inference) and goes home only after 3 s; 750 ms still applies
+  when frames arrive and show nobody. Bursts of camera datagram loss used to
+  swing the head home while the person was still in front of it.
+- When most idle-scan frames break under the light Wi-Fi power save, the
+  camera stream switches its lease to `none` for the rest of that stream
+  (status `wifi_lease_mode`). On a noisy network nine in ten idle frames broke
+  and a person in view went unnoticed for a minute.
+- The camera stream re-sends its Wi-Fi lease when broken frames outnumber
+  whole ones (the firmware drops to `max_modem` after every audio session),
+  backing off when the mode was already set.
+
+### Gateway (music)
+
+- Add YouTube Music playback through Pear Desktop's API Server plugin
+  (`music_play` / `music_control` / `music_now_playing`). Pear Desktop wraps
+  the official web player, so playback uses the user's own signed-in session
+  (Premium included) and plays on the PC; the gateway only sends commands.
+  `music_play(query)` searches songs, queues the top hit after the current
+  song and jumps to it. The first command asks Pear Desktop to allow the
+  client `stackchan-mcp`. Settings: `STACKCHAN_MUSIC_URL`,
+  `STACKCHAN_MUSIC_CLIENT_ID`. The tools work without a connected device.
+- Voice mode turns the music down (volume slider 30) when the robot is called
+  or given a request, keeps it down while the reply is made and while the
+  robot talks, and restores the previous slider value 1.5 s after the reply.
+  A volume set meanwhile is kept. Settings: `STACKCHAN_MUSIC_DUCK`,
+  `STACKCHAN_MUSIC_DUCK_LEVEL`, `STACKCHAN_MUSIC_DUCK_RELEASE_S`,
+  `STACKCHAN_MUSIC_DUCK_REPLY_WAIT_S`. `voice_mode_status` adds `music_duck`.
 
 ### Studio
 

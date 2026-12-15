@@ -17,6 +17,10 @@ Design notes:
   recover on their own.
 * Utterances that finish while the gateway is playing TTS are dropped, so the
   robot does not answer itself.
+* While speech plays on a PC speaker (and for a short echo tail after), the
+  microphone audio is replaced with silence before recognition: a Bluetooth
+  speaker is still playing when the device turns its microphone back on, and
+  a misheard echo cannot be told from the user by its text.
 * The engine is chosen by name (``STACKCHAN_VOICE_STT_ENGINE``); nothing here
   depends on a particular ASR backend. Cloud engines may bill for the whole
   time the stream is open (Soniox does).
@@ -30,6 +34,7 @@ import os
 import re
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from itertools import count
 from typing import Any
@@ -39,6 +44,7 @@ import aiohttp
 from ..audio_stream import is_recording, recording_owner, start_recording, stop_recording_if_owner
 from ..stt import get_registry, open_utterance_stream
 from ..stt.audio_utils import StreamingOpusDecoder
+from ..music_duck import DuckConfig, MusicDucker, music_duck_enabled_from_env
 from .wake import DEFAULT_WAKE_WORDS, Decision, WakeTracker
 
 logger = logging.getLogger(__name__)
@@ -55,12 +61,13 @@ ASR_KEEPALIVE_INTERVAL_S = 5.0
 ASR_RECONNECT_MAX_BACKOFF_S = 30.0
 RECENT_UTTERANCES = 20
 WAKE_LOG_SIZE = 50
-_SET_AVATAR_TOOL = "self.display.set_avatar"
 DEFAULT_CONVERSATION_S = 20.0
 #: A conversation window opens when the robot stops talking within this many
 #: seconds of a request (so unprompted chatter long after does not open one).
 CONVERSATION_AFTER_COMMAND_S = 90.0
-DEFAULT_ACK_PHRASES: tuple[str, ...] = ("うん！", "えっとね")
+#: None by default: what the robot says, and when, is left to the agent
+#: behind the voice hook. ``STACKCHAN_VOICE_ACK_PHRASES`` can add some.
+DEFAULT_ACK_PHRASES: tuple[str, ...] = ()
 
 
 #: How long after the robot spoke its words may come back through the
@@ -233,11 +240,15 @@ class VoiceModeConfig:
     #: (0 turns it off).
     conversation_s: float = DEFAULT_CONVERSATION_S
     #: Short phrases played at once when the robot is called, while the reply
-    #: is still being made. Synthesised once when voice mode starts.
+    #: is still being made (none by default). Synthesised once at start.
     ack_phrases: tuple[str, ...] = DEFAULT_ACK_PHRASES
     #: How long the recogniser waits for silence before ending an utterance
     #: (engines that support it; None = engine default).
     endpoint_ms: int | None = None
+    #: Turn YouTube Music in Pear Desktop down while the robot is being
+    #: talked to or is talking (see :mod:`stackchan_mcp.music_duck`). On by
+    #: default from the environment; off when the config is built directly.
+    music_duck: bool = False
 
     @classmethod
     def from_env(cls) -> "VoiceModeConfig":
@@ -260,6 +271,7 @@ class VoiceModeConfig:
             conversation_s=_env_float("STACKCHAN_VOICE_CONVERSATION_S", DEFAULT_CONVERSATION_S),
             ack_phrases=_ack_phrases_from_env(),
             endpoint_ms=_env_int("STACKCHAN_VOICE_ENDPOINT_MS"),
+            music_duck=music_duck_enabled_from_env(),
         )
 
     def stream_options(self) -> dict[str, Any]:
@@ -286,7 +298,8 @@ class VoiceMode:
         self._config = config
         self._owner = f"{VOICE_MODE_OWNER_PREFIX}-{next(_owner_counter)}"
         self._wake = WakeTracker(config.wake_words, follow_up_s=config.follow_up_s)
-        self._opus_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=OPUS_QUEUE_MAX_FRAMES)
+        # (frame, heard while the PC speaker was audible)
+        self._opus_queue: asyncio.Queue[tuple[bytes, bool]] = asyncio.Queue(maxsize=OPUS_QUEUE_MAX_FRAMES)
         self._pcm_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=PCM_QUEUE_MAX_CHUNKS)
         self._decoder: StreamingOpusDecoder | None = None
         self._stop_event = asyncio.Event()
@@ -321,7 +334,9 @@ class VoiceMode:
         self._commands = 0
         self._wakes = 0
         self._dropped_while_speaking = 0
+        self._muted_frames = 0
         self._last_utterance: str | None = None
+        self._last_utterance_at: float | None = None
         self._last_command: str | None = None
         # Recent utterances and what was decided, for tuning wake words.
         self._recent: deque[dict[str, Any]] = deque(maxlen=RECENT_UTTERANCES)
@@ -330,6 +345,9 @@ class VoiceMode:
         self._wake_log: deque[dict[str, Any]] = deque(maxlen=WAKE_LOG_SIZE)
         self._last_error: str | None = None
         self._started_wall: float | None = None
+        self._ducker: MusicDucker | None = (
+            MusicDucker(self._speaking, DuckConfig.from_env()) if config.music_duck else None
+        )
 
     # --- lifecycle --------------------------------------------------------
 
@@ -349,6 +367,10 @@ class VoiceMode:
             asyncio.create_task(self._listen_watchdog_loop(), name="stackchan-voice-watchdog"),
             asyncio.create_task(self._asr_loop(), name="stackchan-voice-asr"),
         ]
+        if self._ducker is not None:
+            self._tasks.append(
+                asyncio.create_task(self._ducker.run(self._stop_event), name="stackchan-voice-music-duck")
+            )
         if self._config.ack_phrases and not self._ack_clips:
             self._spawn(self._prepare_ack_clips())
         logger.info("voice mode started (engine=%s, wake=%s)", self._config.engine, ",".join(self._config.wake_words))
@@ -367,6 +389,11 @@ class VoiceMode:
                 pass
         self._tasks = []
         self._background.clear()
+        if self._ducker is not None:
+            try:
+                await asyncio.wait_for(self._ducker.restore(), timeout=5.0)
+            except Exception as exc:  # best effort
+                logger.debug("voice mode music restore failed: %s", exc)
         stop_recording_if_owner(self._owner)
         try:
             await asyncio.wait_for(self._send_listen_stop(), timeout=3.0)
@@ -401,6 +428,8 @@ class VoiceMode:
             "commands": self._commands,
             "dropped_while_speaking": self._dropped_while_speaking,
             "dropped_own_voice": self._dropped_echo,
+            # Microphone frames silenced because the PC speaker was audible.
+            "muted_frames": self._muted_frames,
             "last_audio_age_ms": int((now - self._last_audio_at) * 1000)
             if now is not None and self._last_audio_at is not None
             else None,
@@ -410,7 +439,21 @@ class VoiceMode:
             "wake_log": list(self._wake_log),
             "last_error": self._last_error,
             "running_since": self._started_wall,
+            "music_duck": self._ducker.status() if self._ducker is not None else None,
         }
+
+    def recently_heard(self, within_s: float) -> bool:
+        """Whether someone spoke or the robot is waiting for a follow-up.
+
+        Lets other gateway features (autonomous speech) stay quiet while a
+        conversation is going on.
+        """
+        now = self._now_or_none()
+        if now is None or not self._active:
+            return False
+        if self._wake.armed_at(now):
+            return True
+        return self._last_utterance_at is not None and now - self._last_utterance_at < within_s
 
     # --- device capture (mirrors beat mode) -------------------------------
 
@@ -453,16 +496,20 @@ class VoiceMode:
             await self._gateway.esp32.send_listen_state("stop")
 
     def _enqueue_opus(self, frame: bytes) -> None:
+        from ..tts.local_speaker import speaker_audible
+
         self._frames += 1
+        # Judged on arrival: the queue may hold frames past the end of playback.
+        item = (frame, speaker_audible())
         try:
-            self._opus_queue.put_nowait(frame)
+            self._opus_queue.put_nowait(item)
         except asyncio.QueueFull:
             self._drain_one(self._opus_queue)
-            self._opus_queue.put_nowait(frame)
+            self._opus_queue.put_nowait(item)
 
     async def _decode_loop(self) -> None:
         while not self._stop_event.is_set():
-            frame = await self._opus_queue.get()
+            frame, muted = await self._opus_queue.get()
             try:
                 pcm = self._decoder.decode_frame(frame) if self._decoder else b""
             except Exception as exc:
@@ -470,6 +517,12 @@ class VoiceMode:
                 continue
             if not pcm:
                 continue
+            if muted:
+                # Decoded anyway to keep the decoder's state; equal-length
+                # silence keeps the recogniser's timing and lets it end an
+                # utterance that was open.
+                self._muted_frames += 1
+                pcm = bytes(len(pcm))
             self._last_audio_at = asyncio.get_running_loop().time()
             self._restart_backoff_s = 1.0
             try:
@@ -516,6 +569,8 @@ class VoiceMode:
         reply_spoken, self._reply_spoken = self._reply_spoken, False
         if reply_spoken:  # not when only the acknowledgement ended
             self._echo_tails = []
+            if self._ducker is not None:
+                self._ducker.reply_done(now)
         if (
             reply_spoken  # not just the quick acknowledgement
             and self._config.conversation_s > 0
@@ -650,6 +705,7 @@ class VoiceMode:
     async def handle_utterance(self, text: str) -> Decision:
         self._utterances += 1
         self._last_utterance = text
+        self._last_utterance_at = asyncio.get_running_loop().time()
         if self._speaking():
             self._dropped_while_speaking += 1
             self._echo_skipped_since_call = True
@@ -693,23 +749,21 @@ class VoiceMode:
         if decision.kind == "wake":
             self._wakes += 1
             logger.info("voice mode: called (%s)", text)
-            self._spawn(self._set_face("surprised"))
+            if self._ducker is not None:
+                self._ducker.hold(now, self._wake.follow_up_s)
             self._spawn(self._play_ack())
-            self._spawn(self._relax_face_if_no_follow_up(self._commands, self._wakes))
         elif decision.kind == "command":
             self._commands += 1
             self._last_command = decision.text
             self._last_command_at = asyncio.get_running_loop().time()
             logger.info("voice mode command: %s", decision.text)
-            self._spawn(self._set_face("thinking"))
+            if self._ducker is not None:
+                self._ducker.hold(now)
             self._spawn(self._play_ack())
             self._spawn(self._dispatch(decision.text, text))
         return decision
 
     async def _dispatch(self, command: str, utterance: str) -> None:
-        if not self._config.hook_url:
-            logger.warning("voice mode command not delivered (STACKCHAN_VOICE_HOOK_URL unset): %s", command)
-            return
         body = {
             "type": "voice_command",
             "text": command,
@@ -718,6 +772,19 @@ class VoiceMode:
             "device_id": getattr(getattr(self._gateway.esp32, "connection", None), "device_id", None),
             "at": time.time(),
         }
+        if _command_listeners:
+            # A connected voice agent (the voice relay in commands mode) answers
+            # instead of the hook, so the robot does not reply twice.
+            for listener in list(_command_listeners):
+                try:
+                    await listener(body)
+                except Exception as exc:
+                    self._last_error = f"voice command listener failed: {exc}"
+                    logger.warning("voice command listener failed: %s", exc)
+            return
+        if not self._config.hook_url:
+            logger.warning("voice mode command not delivered (STACKCHAN_VOICE_HOOK_URL unset): %s", command)
+            return
         headers = {"Authorization": f"Bearer {self._config.hook_token}"} if self._config.hook_token else {}
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
@@ -728,20 +795,6 @@ class VoiceMode:
         except Exception as exc:
             self._last_error = f"voice hook failed: {exc}"
             logger.warning("voice hook failed: %s", exc)
-
-    async def _relax_face_if_no_follow_up(self, commands_before: int, wakes_before: int) -> None:
-        """Drop the "called" face when nobody follows the name with a request."""
-        await asyncio.sleep(self._wake.follow_up_s)
-        if self._active and self._commands == commands_before and self._wakes == wakes_before:
-            await self._set_face("idle")
-
-    async def _set_face(self, face: str) -> None:
-        if not self._device_connected():
-            return
-        try:
-            await self._gateway.esp32.call_tool(_SET_AVATAR_TOOL, {"face": face})
-        except Exception as exc:  # feedback only
-            logger.debug("voice mode face %s failed: %s", face, exc)
 
     # --- helpers ------------------------------------------------------------
 
@@ -790,6 +843,20 @@ class VoiceMode:
 _mode: VoiceMode | None = None
 _lock: asyncio.Lock | None = None
 
+CommandListener = Callable[[dict[str, Any]], Awaitable[None]]
+#: While any listener is registered, commands go to the listeners and not to
+#: ``STACKCHAN_VOICE_HOOK_URL``.
+_command_listeners: list[CommandListener] = []
+
+
+def add_command_listener(listener: CommandListener) -> None:
+    _command_listeners.append(listener)
+
+
+def remove_command_listener(listener: CommandListener) -> None:
+    if listener in _command_listeners:
+        _command_listeners.remove(listener)
+
 
 def _get_lock() -> asyncio.Lock:
     global _lock
@@ -812,6 +879,11 @@ async def stop_voice_mode() -> dict[str, Any]:
         if _mode is None:
             return {"active": False}
         return await _mode.stop()
+
+
+def voice_recently_heard(within_s: float) -> bool:
+    """True while voice mode heard speech within ``within_s`` or awaits a follow-up."""
+    return _mode is not None and _mode.recently_heard(within_s)
 
 
 def get_voice_mode_status() -> dict[str, Any]:

@@ -52,6 +52,16 @@ export const ENV_GROUPS: EnvGroup[] = [
       { key: "VISION_TOKEN", label: "撮影用トークン", kind: "secret", hint: "未設定なら STACKCHAN_TOKEN を使います。" },
       { key: "STACKCHAN_CAMERA_DATAGRAM_HOST", label: "カメラ UDP の宛先ホスト" },
       { key: "STACKCHAN_FACE_FOLLOW_MODEL", label: "顔追従モデル（ONNX のパス）", hint: "face-follow の追加パッケージが必要です。" },
+      {
+        key: "STACKCHAN_FACE_FOLLOW_DEVICE",
+        label: "顔追従の推論デバイス",
+        kind: "select",
+        options: [
+          { value: "", label: "自動（GPU 版が入っていれば GPU）" },
+          { value: "cpu", label: "CPU" },
+          { value: "cuda", label: "NVIDIA GPU（face-follow-cuda が必要）" },
+        ],
+      },
     ],
   },
   {
@@ -161,8 +171,58 @@ export const ENV_GROUPS: EnvGroup[] = [
       { key: "STACKCHAN_VOICE_HOOK_URL", label: "用件の送り先 URL", placeholder: "http://127.0.0.1:7872/voice" },
       { key: "STACKCHAN_VOICE_HOOK_TOKEN", label: "送り先のトークン", kind: "secret", hint: "未設定なら STACKCHAN_TOKEN を使います。" },
       { key: "STACKCHAN_VOICE_CONVERSATION_S", label: "返事のあと名前なしで話せる秒数", kind: "number", placeholder: "20（0 で無効）" },
-      { key: "STACKCHAN_VOICE_ACK_PHRASES", label: "呼ばれた直後の相づち（カンマ区切り）", placeholder: "うん！,えっとね（off で無効）" },
+      { key: "STACKCHAN_VOICE_ACK_PHRASES", label: "呼ばれた直後の決まった相づち（カンマ区切り）", placeholder: "なし（返事はエージェントに任せる）" },
       { key: "STACKCHAN_VOICE_ENDPOINT_MS", label: "話し終わりとみなす無音（ミリ秒）", kind: "number", placeholder: "エンジンの既定（Soniox は 1000）" },
+    ],
+  },
+  {
+    id: "autonomy",
+    title: "自律モード（顔を向く・自分から話す）",
+    lead: "顔追従を動かし続け、人が来たらあいさつし、数分おきに自分から話します。話す内容は音声モードのフック URL があればそこに任せます。",
+    vars: [
+      {
+        key: "STACKCHAN_AUTONOMY",
+        label: "ゲートウェイと一緒に開始",
+        kind: "select",
+        options: [
+          { value: "", label: "しない" },
+          { value: "on", label: "する" },
+        ],
+      },
+      {
+        key: "STACKCHAN_AUTONOMY_SPEECH",
+        label: "話し方",
+        kind: "select",
+        options: [
+          { value: "", label: "フックに任せる（フックがなければ話さない）" },
+          { value: "off", label: "話さない（顔追従だけ）" },
+        ],
+      },
+      { key: "STACKCHAN_AUTONOMY_CHATTER_MIN_S", label: "自分から話す間隔・最短（秒）", kind: "number", placeholder: "300", hint: "0 にすると自分からは話しません。" },
+      { key: "STACKCHAN_AUTONOMY_CHATTER_MAX_S", label: "自分から話す間隔・最長（秒）", kind: "number", placeholder: "900" },
+      { key: "STACKCHAN_AUTONOMY_ABSENT_S", label: "あいさつする不在時間（秒）", kind: "number", placeholder: "60", hint: "これより長く誰も見えなかったあとに来た顔にあいさつします。" },
+      { key: "STACKCHAN_AUTONOMY_GREET_COOLDOWN_S", label: "あいさつの最短間隔（秒）", kind: "number", placeholder: "300" },
+    ],
+  },
+  {
+    id: "music",
+    title: "音楽（YouTube Music / Pear Desktop）",
+    lead: "Pear Desktop の API Server を通して、PC で YouTube Music を流します。音声モードでは、話しかけている間だけ音楽を下げます。",
+    vars: [
+      { key: "STACKCHAN_MUSIC_URL", label: "Pear Desktop API Server の URL", placeholder: "http://127.0.0.1:26538" },
+      { key: "STACKCHAN_MUSIC_CLIENT_ID", label: "許可を求めるクライアント ID", placeholder: "stackchan-mcp" },
+      {
+        key: "STACKCHAN_MUSIC_DUCK",
+        label: "話しかけている間は音楽を下げる",
+        kind: "select",
+        options: [
+          { value: "", label: "下げる" },
+          { value: "off", label: "下げない" },
+        ],
+      },
+      { key: "STACKCHAN_MUSIC_DUCK_LEVEL", label: "下げている間の音量スライダー（0〜100）", kind: "number", placeholder: "30" },
+      { key: "STACKCHAN_MUSIC_DUCK_RELEASE_S", label: "話し終えてから戻すまで（秒）", kind: "number", placeholder: "1.5" },
+      { key: "STACKCHAN_MUSIC_DUCK_REPLY_WAIT_S", label: "返事がないとき下げておく最長（秒）", kind: "number", placeholder: "20" },
     ],
   },
   {
@@ -188,6 +248,7 @@ export const EXTRAS = [
   { id: "stt-faster-whisper-cuda", label: "音声認識: faster-whisper（ローカル・GPU）" },
   { id: "stt-openai", label: "音声認識: OpenAI" },
   { id: "face-follow", label: "顔追従（onnxruntime）" },
+  { id: "face-follow-cuda", label: "顔追従（NVIDIA GPU・onnxruntime-gpu）" },
 ];
 
 export function generateToken(): string {

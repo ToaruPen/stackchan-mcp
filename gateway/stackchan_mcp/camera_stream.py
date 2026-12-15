@@ -15,13 +15,29 @@ import time
 from typing import Any, Protocol
 
 from .camera_metrics import BoundedLatencyHistogram
-from .wifi_power_save import acquire_wifi_power_save, release_wifi_power_save
+from .wifi_power_save import (
+    WIFI_PS_SCAN_MODE,
+    WIFI_PS_STREAM_MODE,
+    acquire_wifi_power_save,
+    reapply_wifi_power_save,
+    release_wifi_power_save,
+)
 
 
 _SCL1_MAGIC = b"SCL1"
 _CAMERA_FRAME_KIND = 1
 _HEADER_OFFSET = 8
 CAMERA_STREAM_IDLE_TIMEOUT_S = 30.0
+#: How often :meth:`CameraStreamService.heal_power_save` compares delivered
+#: and broken frames, and the least time between two re-applies.
+POWER_SAVE_HEAL_WINDOW_S = 2.0
+POWER_SAVE_HEAL_COOLDOWN_S = 5.0
+#: When a re-apply finds the mode already set, the loss had another cause
+#: (for example the device CPU or radio busy with voice audio); back off so the
+#: extra tool calls, which also keep the device screen awake, stay rare.
+POWER_SAVE_HEAL_MAX_COOLDOWN_S = 300.0
+#: Broken frames in one window needed before the lease is re-sent.
+POWER_SAVE_HEAL_MIN_BROKEN = 3
 logger = logging.getLogger(__name__)
 
 
@@ -381,20 +397,44 @@ class CameraStreamService:
         self._subscribers = 0
         self._fps: int | None = None
         self._quality: int | None = None
+        self._low_latency = True
         self._physical_running = False
         self._stop_pending = False
         self._wifi_lease_active = False
+        self._wifi_lease_mode = WIFI_PS_STREAM_MODE
+        self._heal_window: tuple[float, int, int] | None = None
+        self._heal_last_at: float | None = None
+        self._heals = 0
+        self._heal_cooldown_s = POWER_SAVE_HEAL_COOLDOWN_S
         self._idle_generation = 0
         self._idle_expiry_handle: asyncio.TimerHandle | None = None
         self._datagram_lease_active = False
 
-    async def acquire(self, *, fps: int, quality: int) -> dict[str, Any]:
+    async def acquire(
+        self,
+        *,
+        fps: int,
+        quality: int,
+        low_latency: bool = True,
+    ) -> dict[str, Any]:
+        """Start or share the stream.
+
+        ``low_latency`` keeps the device Wi-Fi out of power save for the life
+        of the stream. Pass False for slow background scans: the radio then
+        dozes between DTIM beacons (``min_modem``), which costs the battery
+        far less. (The firmware's deeper idle mode, ``max_modem``, loses most
+        camera datagrams, so scans still hold a lease.)
+        """
         _require_stream_integer(fps, "fps", 1, 20)
         _require_stream_integer(quality, "quality", 1, 100)
 
         async with self._lock:
             if self._subscribers > 0:
-                if fps != self._fps or quality != self._quality:
+                if (
+                    fps != self._fps
+                    or quality != self._quality
+                    or low_latency != self._low_latency
+                ):
                     raise RuntimeError(
                         "camera stream is already running with a different configuration"
                     )
@@ -413,10 +453,15 @@ class CameraStreamService:
             if not self._device.supports_camera_stream:
                 raise RuntimeError("device does not advertise camera streaming")
 
-            await self._start_physical_stream(fps=fps, quality=quality)
+            await self._start_physical_stream(
+                fps=fps,
+                quality=quality,
+                low_latency=low_latency,
+            )
             self._subscribers = 1
             self._fps = fps
             self._quality = quality
+            self._low_latency = low_latency
             self.touch()
             return self.status()
 
@@ -461,7 +506,7 @@ class CameraStreamService:
                     self._datagram_lease_active = False
             await self._frames.clear()
             if self._wifi_lease_active:
-                await release_wifi_power_save(self._device)
+                await release_wifi_power_save(self._device, self._wifi_lease_mode)
                 self._wifi_lease_active = False
 
     async def on_device_ready(self) -> None:
@@ -476,8 +521,76 @@ class CameraStreamService:
             await self._start_physical_stream(
                 fps=self._fps,
                 quality=self._quality,
+                low_latency=self._low_latency,
             )
             self.touch()
+
+    async def heal_power_save(self, *, now: float | None = None) -> bool:
+        """Re-send the leased Wi-Fi mode when frames start arriving broken.
+
+        The firmware puts Wi-Fi back into its deep power save (``max_modem``)
+        whenever an audio session ends -- after every ``say`` or listen. A
+        running stream then loses most datagrams. When broken frames outnumber
+        complete ones over a short window, re-apply the lease. Cheap to call
+        on every observation; returns True when it re-applied.
+        """
+        if not (self._physical_running and self._wifi_lease_active):
+            self._heal_window = None
+            return False
+        now = time.monotonic() if now is None else now
+        status = self._device.camera_datagram_status()
+        broken = status.get("replaced_incomplete_frames")
+        complete = status.get("completed_frames")
+        if not isinstance(broken, int) or not isinstance(complete, int):
+            return False
+        window = self._heal_window
+        if window is None or broken < window[1] or complete < window[2]:
+            self._heal_window = (now, broken, complete)
+            return False
+        if now - window[0] < POWER_SAVE_HEAL_WINDOW_S:
+            return False
+        self._heal_window = (now, broken, complete)
+        new_broken = broken - window[1]
+        new_complete = complete - window[2]
+        if new_broken < POWER_SAVE_HEAL_MIN_BROKEN or new_broken <= new_complete:
+            return False
+        if self._wifi_lease_mode == WIFI_PS_SCAN_MODE:
+            # The light power save loses most frames on this network: keep
+            # the radio awake for the rest of this stream. The slow frame rate
+            # still saves the encoding and radio time per frame.
+            await acquire_wifi_power_save(self._device, WIFI_PS_STREAM_MODE)
+            await release_wifi_power_save(self._device, WIFI_PS_SCAN_MODE)
+            self._wifi_lease_mode = WIFI_PS_STREAM_MODE
+            self._heal_last_at = now
+            self._heals += 1
+            logger.info(
+                "camera stream: %d of %d frames broke under Wi-Fi power save; keeping the radio awake",
+                new_broken,
+                new_broken + new_complete,
+            )
+            return True
+        if (
+            self._heal_last_at is not None
+            and now - self._heal_last_at < self._heal_cooldown_s
+        ):
+            return False
+        self._heal_last_at = now
+        self._heals += 1
+        logger.info(
+            "camera stream: %d of %d frames broke; re-applying Wi-Fi power save",
+            new_broken,
+            new_broken + new_complete,
+        )
+        result = await reapply_wifi_power_save(self._device)
+        previous = result.get("previous") if isinstance(result, dict) else None
+        if previous is not None and previous == result.get("current"):
+            self._heal_cooldown_s = min(
+                self._heal_cooldown_s * 2,
+                POWER_SAVE_HEAL_MAX_COOLDOWN_S,
+            )
+        else:
+            self._heal_cooldown_s = POWER_SAVE_HEAL_COOLDOWN_S
+        return True
 
     def can_accept_frames(self) -> bool:
         """Return whether the active device may publish completed frames."""
@@ -522,8 +635,16 @@ class CameraStreamService:
             except BaseException as exc:
                 logger.warning("camera stream idle lease cleanup failed: %s", exc)
 
-    async def _start_physical_stream(self, *, fps: int, quality: int) -> None:
-        await acquire_wifi_power_save(self._device)
+    async def _start_physical_stream(
+        self,
+        *,
+        fps: int,
+        quality: int,
+        low_latency: bool = True,
+    ) -> None:
+        lease_mode = WIFI_PS_STREAM_MODE if low_latency else WIFI_PS_SCAN_MODE
+        await acquire_wifi_power_save(self._device, lease_mode)
+        self._wifi_lease_mode = lease_mode
         self._wifi_lease_active = True
         self._stop_pending = True
         try:
@@ -584,7 +705,7 @@ class CameraStreamService:
 
         if self._wifi_lease_active:
             try:
-                await release_wifi_power_save(self._device)
+                await release_wifi_power_save(self._device, self._wifi_lease_mode)
             except BaseException as exc:
                 failures.append(exc)
             finally:
@@ -604,6 +725,10 @@ class CameraStreamService:
             "subscribers": self._subscribers,
             "fps": self._fps,
             "quality": self._quality,
+            "low_latency": self._low_latency if self._subscribers > 0 else None,
+            "power_save_heals": self._heals,
+            "wifi_lease_mode": self._wifi_lease_mode if self._wifi_lease_active else None,
+            "power_save_heal_cooldown_s": self._heal_cooldown_s,
             "physical_running": self._physical_running,
             "cleanup_pending": self._stop_pending,
             "idle_timeout_s": self._idle_timeout_s,

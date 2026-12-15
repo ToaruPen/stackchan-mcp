@@ -82,6 +82,11 @@ async def _pc_speaker(
         # Opening a Bluetooth output can take a while; keep the loop free.
         await asyncio.to_thread(playback.start)
         opened = True
+    except asyncio.CancelledError:
+        # start() may still finish in its thread; close it so the speaker
+        # (and voice mode's muted microphone) is not left on.
+        playback.close()
+        raise
     except Exception as exc:
         logger.warning("PC speaker unavailable, speaking on the device instead: %s", exc)
     if not opened:

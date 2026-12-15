@@ -40,13 +40,14 @@ def make_mode(monkeypatch: pytest.MonkeyPatch) -> tuple[VoiceMode, list[str]]:
 
 
 @pytest.mark.asyncio
-async def test_command_is_dispatched_and_face_set(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_command_is_dispatched_without_a_reaction_of_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
     mode, sent = make_mode(monkeypatch)
     decision = await mode.handle_utterance("スタックチャン、今日の予定は？")
     await asyncio.sleep(0)
     assert decision.kind == "command"
     assert sent == ["今日の予定は"]
-    assert ("self.display.set_avatar", {"face": "thinking"}) in mode._gateway.esp32.tool_calls
+    # The face, words and moves are the agent's to choose.
+    assert mode._gateway.esp32.tool_calls == []
     assert mode.status()["commands"] == 1
 
 
@@ -63,37 +64,14 @@ async def test_utterances_while_speaking_are_dropped(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
-async def test_name_only_shows_surprise_then_follow_up(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_name_only_then_follow_up(monkeypatch: pytest.MonkeyPatch) -> None:
     mode, sent = make_mode(monkeypatch)
+    mode._active = True
     assert (await mode.handle_utterance("スタックチャン")).kind == "wake"
     assert (await mode.handle_utterance("歌って")).kind == "command"
     await asyncio.sleep(0)
     assert sent == ["歌って"]
-    faces = [args["face"] for name, args in mode._gateway.esp32.tool_calls if name == "self.display.set_avatar"]
-    assert faces == ["surprised", "thinking"]
-
-
-@pytest.mark.asyncio
-async def test_called_face_relaxes_when_no_request_follows(monkeypatch: pytest.MonkeyPatch) -> None:
-    mode, _ = make_mode(monkeypatch)
-    mode._active = True
-    mode._wake.follow_up_s = 0.01
-    assert (await mode.handle_utterance("スタックチャン")).kind == "wake"
-    await asyncio.sleep(0.05)
-    faces = [args["face"] for name, args in mode._gateway.esp32.tool_calls if name == "self.display.set_avatar"]
-    assert faces == ["surprised", "idle"]
-
-
-@pytest.mark.asyncio
-async def test_called_face_stays_for_the_follow_up_request(monkeypatch: pytest.MonkeyPatch) -> None:
-    mode, _ = make_mode(monkeypatch)
-    mode._active = True
-    mode._wake.follow_up_s = 0.05
-    await mode.handle_utterance("スタックチャン")
-    await mode.handle_utterance("歌って")
-    await asyncio.sleep(0.1)
-    faces = [args["face"] for name, args in mode._gateway.esp32.tool_calls if name == "self.display.set_avatar"]
-    assert faces == ["surprised", "thinking"]
+    assert mode._gateway.esp32.tool_calls == []
 
 
 def test_unknown_engine_is_rejected() -> None:
@@ -143,6 +121,18 @@ async def test_wake_log_keeps_wakes_past_room_chatter(monkeypatch: pytest.Monkey
     assert len(status["recent"]) == 20  # chatter pushed the call out of "recent"
     assert [e["text"] for e in status["wake_log"]] == ["スタックチャン、こんにちは"]
     assert status["wake_log"][0]["how"] == "exact"
+
+
+@pytest.mark.asyncio
+async def test_recently_heard_tracks_utterances_and_follow_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    mode, _ = make_mode(monkeypatch)
+    mode._active = True
+    assert mode.recently_heard(30.0) is False
+    await mode.handle_utterance("えーと")
+    assert mode.recently_heard(30.0) is True
+    assert mode.recently_heard(0.0) is False
+    await mode.handle_utterance("スタックチャン")
+    assert mode.recently_heard(0.0) is True  # waiting for the follow-up
 
 
 @pytest.mark.asyncio
@@ -259,6 +249,8 @@ def test_conversation_ack_and_endpoint_settings(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.delenv("STACKCHAN_VOICE_ENDPOINT_MS")
     config = VoiceModeConfig.from_env()
     assert config.ack_phrases == ()
+    monkeypatch.delenv("STACKCHAN_VOICE_ACK_PHRASES")
+    assert VoiceModeConfig.from_env().ack_phrases == ()  # none unless asked for
     assert "max_endpoint_delay_ms" not in config.stream_options()
 
 
@@ -532,3 +524,33 @@ async def test_own_voice_catch_loosens_later_short_matches(monkeypatch: pytest.M
     assert (await mode.handle_utterance("げんき")).kind == "ignore"
     assert sent == []
 
+
+
+class _FakeDecoder:
+    def decode_frame(self, frame: bytes) -> bytes:
+        return b"\x01\x02" * 4  # speech-like, never silence
+
+
+@pytest.mark.asyncio
+async def test_microphone_is_silenced_while_the_pc_speaker_is_audible(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The robot's own speech from a Bluetooth speaker never reaches recognition."""
+    from stackchan_mcp.tts import local_speaker
+
+    mode, _ = make_mode(monkeypatch)
+    mode._decoder = _FakeDecoder()  # type: ignore[assignment]
+    audible = True
+    monkeypatch.setattr(local_speaker, "speaker_audible", lambda now=None: audible)
+
+    mode._enqueue_opus(b"echo")
+    audible = False
+    # Queued while audible, decoded after playback ended: still silenced.
+    mode._enqueue_opus(b"user")
+    task = asyncio.create_task(mode._decode_loop())
+    try:
+        first = await asyncio.wait_for(mode._pcm_queue.get(), 1)
+        second = await asyncio.wait_for(mode._pcm_queue.get(), 1)
+    finally:
+        task.cancel()
+    assert first == bytes(8)
+    assert second == b"\x01\x02" * 4
+    assert mode.status()["muted_frames"] == 1
