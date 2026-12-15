@@ -325,14 +325,21 @@ jobs:
           # CHANGELOG diff shape — over-strict CI blocks legitimate
           # contributor workflows (mixing a new entry with a small
           # polish, consolidating duplicates) for no end-user benefit.
-          BASE_TEXT="$(git show "$BASE_SHA:CHANGELOG.md")" \
-          HEAD_TEXT="$(git show "$HEAD_SHA:CHANGELOG.md")" \
+          # Files, not environment variables: one variable may hold at
+          # most 128 KiB on Linux ("Argument list too long"), and
+          # CHANGELOG.md has outgrown that.
+          git show "$BASE_SHA:CHANGELOG.md" > "$RUNNER_TEMP/changelog-base.md"
+          git show "$HEAD_SHA:CHANGELOG.md" > "$RUNNER_TEMP/changelog-head.md"
+          BASE_FILE="$RUNNER_TEMP/changelog-base.md" \
+          HEAD_FILE="$RUNNER_TEMP/changelog-head.md" \
           python3 - <<'PY'
           import os
           import sys
 
-          base_text = os.environ["BASE_TEXT"]
-          head_text = os.environ["HEAD_TEXT"]
+          with open(os.environ["BASE_FILE"], encoding="utf-8") as f:
+              base_text = f.read()
+          with open(os.environ["HEAD_FILE"], encoding="utf-8") as f:
+              head_text = f.read()
 
           UNRELEASED_HEADING = "## [Unreleased]"
 
