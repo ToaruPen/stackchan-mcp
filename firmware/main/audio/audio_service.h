@@ -149,6 +149,11 @@ public:
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
     void SetModelsList(srmodel_list_t* models_list);
+    // Muted playback: decoded audio still drives the playback level (lip
+    // sync) but the speaker gets silence. Used when the server plays the
+    // same speech on another speaker.
+    void SetPlaybackMuted(bool muted) { playback_muted_.store(muted, std::memory_order_release); }
+    bool IsPlaybackMuted() const { return playback_muted_.load(std::memory_order_acquire); }
 
 private:
     AudioCodec* codec_ = nullptr;
@@ -201,6 +206,7 @@ private:
     bool voice_detected_ = false;
     bool service_stopped_ = true;
     bool audio_input_need_warmup_ = false;
+    std::atomic<bool> playback_muted_{false};
 
     esp_timer_handle_t audio_power_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_input_time_;

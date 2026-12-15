@@ -850,6 +850,29 @@ async def _handle_beat_mode_start(
     return _follow_pose_text({"ok": True, **status})
 
 
+async def _handle_voice_mode_start(gateway: Any, arguments: dict[str, Any]) -> list[TextContent]:
+    from dataclasses import replace
+
+    from .voice import VoiceModeConfig, start_voice_mode, stop_voice_mode
+
+    cfg = VoiceModeConfig.from_env()
+    engine = arguments.get("engine")
+    if isinstance(engine, str) and engine.strip():
+        cfg = replace(cfg, engine=engine.strip())
+    words = arguments.get("wake_words")
+    if isinstance(words, list):
+        cleaned = tuple(str(w).strip() for w in words if str(w).strip())
+        if cleaned:
+            cfg = replace(cfg, wake_words=cleaned)
+    if arguments.get("restart"):
+        await stop_voice_mode()
+    try:
+        status = await start_voice_mode(gateway, cfg)
+    except ValueError as exc:
+        return _follow_pose_text({"ok": False, "error": str(exc)})
+    return _follow_pose_text({"ok": True, **status})
+
+
 async def _handle_beat_mode_stop() -> list[TextContent]:
     from .beat import stop_beat_mode
 
@@ -1125,6 +1148,19 @@ async def _dispatch_mcp_tool(
 
     if name == "stackchan_follow_led_stream":
         return await _handle_follow_led_stream(gateway, arguments)
+
+    if name == "voice_mode_start":
+        return await _handle_voice_mode_start(gateway, arguments)
+
+    if name == "voice_mode_stop":
+        from .voice import stop_voice_mode
+
+        return _follow_pose_text({"ok": True, **(await stop_voice_mode())})
+
+    if name == "voice_mode_status":
+        from .voice import get_voice_mode_status
+
+        return _follow_pose_text({"ok": True, **get_voice_mode_status()})
 
     if name == "beat_mode_start":
         return await _handle_beat_mode_start(gateway, arguments)
@@ -3021,6 +3057,19 @@ def create_server(notify_config: NotifyConfig | None = None) -> StackChanServer:
                                 "Ignored by engines that do not support it."
                             ),
                         },
+                        "pipelined": {
+                            "type": "boolean",
+                            "description": (
+                                "Speak a reply sentence by sentence: send each "
+                                "sentence as its own say with pipelined=true. "
+                                "The next sentence is synthesised while the "
+                                "previous one plays, and pipelined calls are "
+                                "spoken in the order they arrive. Over HTTP "
+                                "they skip the command queue, so other queued "
+                                "commands may run while they play."
+                            ),
+                            "default": False,
+                        },
                     },
                     "required": ["text"],
                 },
@@ -3174,6 +3223,50 @@ def create_server(notify_config: NotifyConfig | None = None) -> StackChanServer:
                         },
                     },
                 },
+            ),
+            Tool(
+                name="voice_mode_start",
+                description=(
+                    "Start always-on voice mode: the gateway keeps the device "
+                    "microphone open, streams it to an STT engine and waits for "
+                    "the robot's name (default: スタックチャン). The text said with "
+                    "or right after the name is POSTed as JSON to "
+                    "STACKCHAN_VOICE_HOOK_URL. Works with any registered STT "
+                    "engine: streaming engines (soniox) end utterances "
+                    "themselves, batch engines (faster-whisper, openai-whisper) "
+                    "are cut on silence. While active, listen() is refused."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "engine": {
+                            "type": "string",
+                            "description": "STT engine name. Default: STACKCHAN_VOICE_STT_ENGINE, else soniox when SONIOX_API_KEY is set, else faster-whisper.",
+                        },
+                        "wake_words": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Names the robot answers to.",
+                        },
+                        "restart": {
+                            "type": "boolean",
+                            "description": "Stop an active voice mode first, to apply new settings.",
+                        },
+                    },
+                },
+            ),
+            Tool(
+                name="voice_mode_stop",
+                description="Stop voice mode and release the device microphone.",
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            Tool(
+                name="voice_mode_status",
+                description=(
+                    "Return voice mode state: engine, capture/recognition state, "
+                    "counters, the last utterance and command, and the last error."
+                ),
+                inputSchema={"type": "object", "properties": {}},
             ),
             Tool(
                 name="beat_mode_stop",

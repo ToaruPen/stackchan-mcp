@@ -1,0 +1,35 @@
+[package]
+name = "stackchan-studio"
+version = "0.1.0"
+description = "Desktop companion for stackchan-mcp: gateway control, settings, device testing and firmware updates"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+name = "stackchan_studio_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["process", "io-util", "sync", "time", "macros", "rt"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+toml_edit = "0.22"
+serialport = { version = "4", default-features = false }
+dirs = "6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

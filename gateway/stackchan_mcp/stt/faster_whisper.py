@@ -35,6 +35,50 @@ import faster_whisper as _faster_whisper  # noqa: F401  (probe-only import)
 from .audio_utils import DEVICE_SAMPLE_RATE
 from .base import STTEngine
 
+#: Segments Whisper itself rates as probably silence are dropped. Without this,
+#: noise between words can come back as invented text.
+NO_SPEECH_DROP_THRESHOLD = 0.6
+#: Whisper's usual hallucination guards: very unsure segments and segments
+#: that repeat themselves (high gzip compression ratio) are dropped.
+MIN_AVG_LOGPROB = -1.0
+MAX_COMPRESSION_RATIO = 2.4
+
+
+def _keep_segment(seg: Any) -> bool:
+    return (
+        getattr(seg, "no_speech_prob", 0.0) < NO_SPEECH_DROP_THRESHOLD
+        and getattr(seg, "avg_logprob", 0.0) >= MIN_AVG_LOGPROB
+        and getattr(seg, "compression_ratio", 0.0) <= MAX_COMPRESSION_RATIO
+    )
+
+_cuda_dll_dirs_added = False
+
+
+def _add_cuda_dll_dirs() -> None:
+    """On Windows, let CTranslate2 find cuBLAS / cuDNN from NVIDIA's pip wheels.
+
+    The ``stt-faster-whisper-cuda`` extra installs ``nvidia-cublas-cu12`` and
+    ``nvidia-cudnn-cu12``, which ship their DLLs under
+    ``site-packages/nvidia/<lib>/bin``. Windows does not search there, so add
+    those directories (and PATH, for libraries that load their dependencies
+    by name) once, before the first GPU model is created.
+    """
+    global _cuda_dll_dirs_added
+    if _cuda_dll_dirs_added or os.name != "nt":
+        return
+    _cuda_dll_dirs_added = True
+    try:
+        import nvidia  # type: ignore[import-not-found]
+    except ImportError:
+        return
+    for base in getattr(nvidia, "__path__", []):
+        for lib in ("cublas", "cudnn", "cuda_nvrtc"):
+            bin_dir = os.path.join(base, lib, "bin")
+            if os.path.isdir(bin_dir):
+                os.add_dll_directory(bin_dir)
+                os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+                logger.debug("added CUDA DLL directory %s", bin_dir)
+
 logger = logging.getLogger(__name__)
 
 
@@ -133,6 +177,9 @@ class FasterWhisperEngine(STTEngine):
             # use so model construction stays lazy.
             from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
+            if self._device != "cpu":
+                _add_cuda_dll_dirs()
+
             logger.info(
                 "Loading faster-whisper model=%s device=%s compute_type=%s",
                 self._model_name,
@@ -162,6 +209,11 @@ class FasterWhisperEngine(STTEngine):
                 Per-call model override. Triggers a re-init the first
                 time a new model is requested (rare); subsequent calls
                 with the same value reuse the cached model.
+
+        ``terms`` (words to favour, used by streaming engines) is ignored on
+        purpose: as Whisper ``hotwords`` it makes the model write those words
+        into noise ("スタックチャン スタックチャン ..."), which falsely wakes
+        voice mode.
         """
         if not pcm:
             raise ValueError("faster-whisper transcribe: empty PCM buffer")
@@ -197,10 +249,12 @@ class FasterWhisperEngine(STTEngine):
                 language=language,
                 beam_size=1,
                 vad_filter=False,
+                condition_on_previous_text=False,
             )
             # ``segments`` is a generator; materialising it concatenates
-            # all chunks of the transcription.
-            text = "".join(seg.text for seg in segments).strip()
+            # all chunks of the transcription. Likely hallucinations
+            # (silence, very unsure or repetitive segments) are skipped.
+            text = "".join(seg.text for seg in segments if _keep_segment(seg)).strip()
             return {
                 "text": text,
                 "language": info.language or (language or ""),

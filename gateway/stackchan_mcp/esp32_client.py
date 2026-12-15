@@ -190,6 +190,10 @@ class ESP32Connection:
         self.session_id = session_id
         self.device_id: str = "unknown"
         self.tools: list[dict[str, Any]] = []
+        #: Set when the device reports it stopped speaking early (touch or
+        #: wake word); cleared by each ``tts`` start. Speech played on a PC
+        #: speaker stops on it, like the device's own speaker does.
+        self.speech_aborted = asyncio.Event()
         self._request_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._connected = True
@@ -475,7 +479,7 @@ class ESP32Connection:
             raise ConnectionError("ESP32 not connected")
         await self._ws_send(opus_frame)
 
-    async def send_tts_state(self, state: str) -> None:
+    async def send_tts_state(self, state: str, *, muted: bool = False) -> None:
         """Send a TTS state notification (``start`` / ``stop`` / ...).
 
         The device's :func:`Application::OnIncomingJson` translates
@@ -486,14 +490,23 @@ class ESP32Connection:
         audio frames in start/stop, the device drops them on the floor
         and the speaker stays silent — the TTS tool returns success
         without anything actually playing.
+
+        ``muted`` (start only) asks the device to decode the speech for lip
+        sync but keep its own speaker silent, because the gateway plays the
+        same speech on a PC speaker. Sent only when true; older firmware
+        ignores it and plays aloud.
         """
         if not self._connected:
             raise ConnectionError("ESP32 not connected")
-        message = {
+        message: dict[str, Any] = {
             "session_id": self.session_id,
             "type": "tts",
             "state": state,
         }
+        if state == "start":
+            self.speech_aborted.clear()
+            if muted:
+                message["muted"] = True
         await self._ws_send(json.dumps(message))
 
     async def send_listen_state(
@@ -501,6 +514,7 @@ class ESP32Connection:
         state: str,
         mode: str = "manual",
         profile: str = "voice",
+        continuous: bool = False,
     ) -> None:
         """Send a listen state notification (``start`` / ``stop``).
 
@@ -522,6 +536,13 @@ class ESP32Connection:
         from the JSON to keep the wire shape compatible with older logs
         and firmware. Beat mode uses ``"raw"`` to bypass the device-side
         speech AFE path.
+
+        ``continuous`` asks the device to keep listening until the gateway
+        sends ``stop``: the stackchan board then skips its 30 s listening
+        timeout and the "now listening" popup cue. Voice mode needs this;
+        without it the device stopped every 30 s, voice mode restarted
+        it, and the microphone heard the cue played on each restart as
+        speech. Sent only when true; older firmware ignores the field.
         """
         if not self._connected:
             raise ConnectionError("ESP32 not connected")
@@ -535,6 +556,8 @@ class ESP32Connection:
             message["mode"] = mode
             if profile != "voice":
                 message["profile"] = profile
+            if continuous:
+                message["continuous"] = True
         await self._ws_send(json.dumps(message))
 
     async def send_avatar_activity(self, state: Literal["thinking", "idle"]) -> None:
@@ -1391,6 +1414,10 @@ class ESP32Manager:
                 elif msg_type == "stackchan-event":
                     await self._emit_stackchan_event(data)
 
+                elif msg_type == "abort":
+                    # The device cut its speech short (touch, wake word).
+                    connection.speech_aborted.set()
+
                 elif msg_type == "listen":
                     # Device-driven listening start/stop notification
                     # (wake word, button press, LCD touch — anything
@@ -2152,17 +2179,23 @@ class ESP32Manager:
         connection = self._target_connection(device_id)
         await connection.send_audio_frame(opus_frame)
 
-    async def send_tts_state(self, state: str, device_id: str | None = None) -> None:
+    async def send_tts_state(
+        self, state: str, device_id: str | None = None, *, muted: bool = False
+    ) -> None:
         """Send a TTS state notification (``start`` / ``stop`` / ...).
 
         Required around audio frame egress so the device transitions
         into ``kDeviceStateSpeaking`` and back; see
         :meth:`ESP32Connection.send_tts_state` for the full rationale.
         ``device_id`` selects the target; omitted (None) reproduces the
-        exact pre-phase2 default-connection behaviour.
+        exact pre-phase2 default-connection behaviour. ``muted``: see
+        :meth:`ESP32Connection.send_tts_state`.
         """
         connection = self._target_connection(device_id)
-        await connection.send_tts_state(state)
+        if muted:
+            await connection.send_tts_state(state, muted=True)
+        else:
+            await connection.send_tts_state(state)
 
     async def send_listen_state(
         self,
@@ -2170,6 +2203,7 @@ class ESP32Manager:
         mode: str = "manual",
         profile: str = "voice",
         device_id: str | None = None,
+        continuous: bool = False,
     ) -> None:
         """Send a listen state notification to put the device into /
         out of listening mode (Issue #91).
@@ -2180,7 +2214,10 @@ class ESP32Manager:
         default-connection behaviour.
         """
         connection = self._target_connection(device_id)
-        await connection.send_listen_state(state, mode=mode, profile=profile)
+        if continuous:
+            await connection.send_listen_state(state, mode=mode, profile=profile, continuous=True)
+        else:
+            await connection.send_listen_state(state, mode=mode, profile=profile)
 
     def get_status(self) -> dict[str, Any]:
         """Get current connection status for the default device.

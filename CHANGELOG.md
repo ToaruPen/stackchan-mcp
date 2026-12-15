@@ -30,6 +30,100 @@ documented-only.
 
 ## [Unreleased]
 
+### Gateway (voice)
+
+- Add always-on voice mode (`voice_mode_start` / `voice_mode_stop` /
+  `voice_mode_status`, or `STACKCHAN_VOICE_MODE=on` at startup). The gateway
+  keeps the device microphone open and streams it to an STT engine. When the
+  robot's name is heard (`STACKCHAN_VOICE_WAKE_WORDS`, default スタックチャン),
+  the request said with it, or right after it, is POSTed to
+  `STACKCHAN_VOICE_HOOK_URL`. Speech that ends while the robot is talking is
+  ignored.
+- Make streaming recognition engine-agnostic: `STTEngine` gains an optional
+  native streaming session (`open_stream`). `stt.open_utterance_stream` gives
+  every engine the same live interface, and batch engines are cut on silence
+  by an energy-based segmenter.
+- Add the Soniox real-time engine (`soniox`, `SONIOX_API_KEY`). It supports
+  native streaming with server-side endpoint detection, and also serves
+  `listen(engine="soniox")`.
+- Voice mode no longer keeps a streaming engine's connection open all the
+  time. A local energy gate opens it only while someone is talking and
+  replays 0.5 s of pre-roll; it finishes the stream 2 s after speech, or
+  when no audio arrives. For Soniox this bills talking time only.
+  `STACKCHAN_VOICE_ALWAYS_STREAM=1` restores always-on. Soniox streams now
+  end with an empty text frame, which Soniox requires; an empty binary
+  frame left them open until a 408 idle timeout.
+- Voice mode wakes only on a name used as a call: opening the utterance
+  (after an optional filler) without a following particle, or followed by
+  a pause. Mentions such as スタックチャンって知ってる？ or a near miss inside
+  a sentence no longer wake it. `voice_mode_status` adds `wake_log`, the
+  last 50 wakes with the name as heard and whether it matched exactly or
+  one sound off.
+- Voice mode accepts a wake name misheard by one sound (for example
+  スタッフちゃん for スタックチャン; hiragana and katakana count as the same),
+  and `voice_mode_status` lists the last 20 utterances with what was decided.
+- faster-whisper: add the `stt-faster-whisper-cuda` extra (cuBLAS 12 / cuDNN 9
+  from NVIDIA's wheels; on Windows their DLL directories are added at model
+  load). Segments Whisper rates as silence, very unsure or repetitive are
+  dropped to suppress invented text on noise.
+- Voice mode starts listening with `continuous: true`, so the device keeps
+  listening until the gateway stops it (needs this release's firmware; older
+  firmware ignores the field). Before, the board stopped listening every
+  30 s, voice mode restarted it, and the "listening" cue played on each
+  restart opened a speech-to-text stream about every 33 s, billed even in an
+  empty room.
+- After the robot's name alone, the surprised face returns to idle when no
+  request follows within the follow-up window.
+- `say` sends the first ~0.5 s of speech (8 frames) ahead of real time and
+  then paces at the playback rate, keeping that cushion on the device.
+  Pacing with no lead let any Wi-Fi delay empty the device's queue, and
+  speech stuttered. `tts.stop` (and the TTS lock) still come when the
+  device has about one frame left to play.
+- Voice mode waits 1 s after the robot stops talking before it starts
+  listening again. A listen start while the device was still playing made
+  it abort the reply and drop the end of the sentence.
+- Speech keeps the device's Wi-Fi out of power save (the same lease the
+  camera stream takes) and restores the previous mode afterwards. In power
+  save the radio dozes between beacons, frames arrive in clumps and speech
+  stutters; it was smooth only while face follow streamed the camera fast.
+- `say` can play on a speaker attached to the gateway PC, such as a
+  Bluetooth speaker the robot cannot reach itself (its ESP32-S3 has
+  Bluetooth LE only). `STACKCHAN_TTS_OUTPUT=speaker` plays the speech on
+  the PC (at the rate it reaches the orchestrator: 16 kHz from the built-in
+  engines) and sends the robot the speech muted, so it only moves
+  its mouth; `both` plays on both. `STACKCHAN_TTS_SPEAKER` picks the
+  output by part of its name, `STACKCHAN_TTS_SPEAKER_DELAY_MS` (default
+  200) delays the mouth to match the speaker's latency. If the speaker
+  cannot be opened the robot speaks aloud as before. New extra:
+  `tts-speaker` (miniaudio, already in `tts-irodori` / `tts-elevenlabs`).
+- Voice mode answers sooner and keeps a conversation going:
+  - When called it says a short acknowledgement at once (`うん！`,
+    `えっとね`; `STACKCHAN_VOICE_ACK_PHRASES`, `off` disables), synthesised
+    once at start so it plays without waiting for the engine.
+  - After it answers a request, the next utterance within
+    `STACKCHAN_VOICE_CONVERSATION_S` (default 20, `0` disables) is a request
+    without the robot's name. The acknowledgement alone does not open it.
+  - Words the robot itself said in the last few seconds are ignored when
+    the microphone hears them back (from a PC speaker, say), so it does not
+    answer itself.
+  - `STACKCHAN_VOICE_ENDPOINT_MS` sets how long a pause ends an utterance
+    (Soniox default 1000).
+- `say` calls on one device are spoken in the order they arrive, even when a
+  later one finishes synthesising first. `say(pipelined=true)` skips the HTTP
+  command queue, so a reply sent sentence by sentence has the next sentence
+  synthesised while the previous one plays.
+
+### Studio
+
+- Add StackChan Studio (`studio/`), a Tauri v2 desktop app for Windows and macOS.
+  It starts and stops the gateway daemon as a child process with Studio-managed
+  environment variables, shows the gateway log and preflight report, and edits
+  `user-defaults.toml`. It reads and writes persistent device settings and
+  exercises the head, face, LEDs, speech, and camera. It can call any MCP tool
+  from a form generated from the tool's schema, and updates firmware over Wi-Fi
+  (`upgrade_firmware`) or USB (esptool through uv). A development chat starts
+  T3 Code threads and sends messages to them through the `t3` CLI.
+
 ### Firmware
 
 - Replace the default image avatar with M5Stack's official procedural LVGL
@@ -38,6 +132,13 @@ documented-only.
   and retain optional runtime image sets. Drive mouth opening from decoded
   playback PCM energy, with silence gating and interruption handling. Static local image files are no
   longer compiled. Include a headless LVGL framebuffer verification tool.
+- A server `listen` start with `"continuous": true` keeps listening until
+  the server sends stop: the stackchan board skips its 30 s listening
+  timeout and no popup cue is played. Touch and wake-word listening keep
+  the timeout.
+- A server `tts` start with `"muted": true` decodes the speech for lip sync
+  but sends silence to the speaker, for speech the server plays on another
+  speaker. Muting ends when the device returns to idle.
 - Keep the automatic-sleep setting and external-power policy consistent:
   enabling automatic sleep on USB still requires the external-power
   auto-off opt-in before the shutdown timer runs.

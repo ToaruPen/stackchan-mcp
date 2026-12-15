@@ -22,6 +22,7 @@ stackchan-mcp/
       boards/
         stackchan/  Board-specific code (servo, touch, avatar, audio)
     scripts/        Build helpers (release.py, avatar_convert/)
+  studio/           Desktop app (Tauri v2: Rust + React), separate process talking to the gateway over HTTP MCP
   docs/             Additional documentation
   CONTRIBUTING.md   Contribution guide, license boundary, release steps
   CHANGELOG.md      Release history
@@ -36,6 +37,7 @@ stackchan-mcp/
 | Build firmware | `firmware/AGENTS.md` | `docker run ... python ./scripts/release.py stackchan` |
 | Flash firmware | `firmware/AGENTS.md` | `esptool.py ... write_flash 0x20000 build/xiaozhi.bin` |
 | Run gateway tests | `gateway/AGENTS.md` | `cd gateway && uv run pytest && uv run ruff check .` |
+| Run / check the desktop app | `studio/README.md` | `cd studio && npm run tauri dev`, `npm run typecheck`, `cargo clippy && cargo test` in `src-tauri/` |
 | Understand the board | `firmware/main/boards/stackchan/AGENTS.md` | Hardware specs, servo/touch/avatar details |
 | Prepare for release | `CONTRIBUTING.md` Per-release steps | Version bump + CHANGELOG promote + tag push |
 
