@@ -199,3 +199,93 @@ async def test_leftover_abort_does_not_silence_the_next_say(speaker, monkeypatch
 
     await send_pcm_audio(_FakeGateway(esp32), PCM_48K, source_rate=48000)
     assert closed_early == [False]
+
+
+class _FakeMiniaudioDevice:
+    fail_start = False
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.closed = False
+
+    def start(self, feed: Any) -> None:
+        if _FakeMiniaudioDevice.fail_start:
+            raise RuntimeError("device busy")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def fake_miniaudio(monkeypatch: pytest.MonkeyPatch) -> type[_FakeMiniaudioDevice]:
+    import sys
+    import types
+
+    module = types.SimpleNamespace(
+        PlaybackDevice=_FakeMiniaudioDevice,
+        SampleFormat=types.SimpleNamespace(SIGNED16="s16"),
+    )
+    monkeypatch.setitem(sys.modules, "miniaudio", module)
+    monkeypatch.setattr(local_speaker, "_open_playbacks", 0)
+    monkeypatch.setattr(local_speaker, "_audible_until", 0.0)
+    monkeypatch.setenv(local_speaker.ECHO_TAIL_ENV, "200")
+    _FakeMiniaudioDevice.fail_start = False
+    return _FakeMiniaudioDevice
+
+
+def test_speaker_is_audible_while_playing_and_for_the_echo_tail(fake_miniaudio) -> None:
+    import time
+
+    assert not local_speaker.speaker_audible()
+    playback = local_speaker.SpeakerPlayback(PCM_48K, 48000, None)
+    playback.start()
+    assert local_speaker.speaker_audible(time.monotonic() + 60)  # however long it plays
+    playback.close()
+    closed_at = time.monotonic()
+    assert local_speaker.speaker_audible(closed_at)
+    assert not local_speaker.speaker_audible(closed_at + 0.25)
+    playback.close()  # closing twice does not extend or unbalance anything
+    assert local_speaker._open_playbacks == 0
+
+
+def test_overlapping_playbacks_keep_the_speaker_audible(fake_miniaudio) -> None:
+    import time
+
+    first = local_speaker.SpeakerPlayback(PCM_48K, 48000, None)
+    second = local_speaker.SpeakerPlayback(PCM_48K, 48000, None)
+    first.start()
+    second.start()
+    first.close()
+    assert local_speaker.speaker_audible(time.monotonic() + 60)
+    second.close()
+    assert not local_speaker.speaker_audible(time.monotonic() + 0.25)
+
+
+def test_failed_start_leaves_the_speaker_silent(fake_miniaudio) -> None:
+    import time
+
+    fake_miniaudio.fail_start = True
+    playback = local_speaker.SpeakerPlayback(PCM_48K, 48000, None)
+    with pytest.raises(RuntimeError):
+        playback.start()
+    assert local_speaker._open_playbacks == 0
+    assert not local_speaker.speaker_audible(time.monotonic() + 0.25)
+
+
+def test_playback_closed_before_it_started_never_plays(fake_miniaudio) -> None:
+    """A say cancelled while the speaker was opening in a thread."""
+    playback = local_speaker.SpeakerPlayback(PCM_48K, 48000, None)
+    playback.close()
+    with pytest.raises(RuntimeError):
+        playback.start()
+    assert local_speaker._open_playbacks == 0
+
+
+def test_echo_tail_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(local_speaker.ECHO_TAIL_ENV, raising=False)
+    assert local_speaker.echo_tail_s() == local_speaker.DEFAULT_ECHO_TAIL_MS / 1000
+    monkeypatch.setenv(local_speaker.ECHO_TAIL_ENV, "450")
+    assert local_speaker.echo_tail_s() == 0.45
+    monkeypatch.setenv(local_speaker.ECHO_TAIL_ENV, "-5")
+    assert local_speaker.echo_tail_s() == 0.0
+    monkeypatch.setenv(local_speaker.ECHO_TAIL_ENV, "long")
+    assert local_speaker.echo_tail_s() == local_speaker.DEFAULT_ECHO_TAIL_MS / 1000

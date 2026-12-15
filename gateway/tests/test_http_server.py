@@ -547,6 +547,12 @@ async def test_bypass_tools_do_not_enter_dispatcher() -> None:
             "voice_mode_start",
             "voice_mode_stop",
             "voice_mode_status",
+            "autonomy_start",
+            "autonomy_stop",
+            "autonomy_status",
+            "music_play",
+            "music_control",
+            "music_now_playing",
         }
     )
     queue = CommandQueue(capacity=2)

@@ -592,3 +592,84 @@ async def test_stream_service_release_is_idempotent_at_zero() -> None:
     assert status["subscribers"] == 0
     assert status["running"] is False
     assert device.calls == []
+
+
+@pytest.mark.asyncio
+async def test_stream_service_low_power_scan_holds_a_light_power_save_lease() -> None:
+    device = RecordingCameraDevice()
+    service = CameraStreamService(device, LatestCameraFrameStore())
+
+    started = await service.acquire(fps=2, quality=60, low_latency=False)
+    with pytest.raises(RuntimeError, match="different configuration"):
+        await service.acquire(fps=2, quality=60)
+    await service.release()
+
+    assert started["low_latency"] is False
+    assert device.calls == [
+        ("self.wifi.set_power_save", {"mode": "min_modem"}),
+        ("self.camera.start_stream", {"fps": 2, "quality": 60}),
+        ("self.camera.stop_stream", {}),
+        ("self.wifi.set_power_save", {"mode": "none"}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_heal_power_save_reapplies_lease_when_frames_break() -> None:
+    device = RecordingCameraDevice()
+    service = CameraStreamService(device, LatestCameraFrameStore())
+    await service.acquire(fps=10, quality=60)
+    device.calls.clear()
+
+    status = device.datagram_status
+    status.update(completed_frames=0, replaced_incomplete_frames=0)
+    assert await service.heal_power_save(now=0.0) is False  # first window
+    status.update(completed_frames=18, replaced_incomplete_frames=1)
+    assert await service.heal_power_save(now=2.0) is False  # healthy
+    status.update(completed_frames=22, replaced_incomplete_frames=14)
+    assert await service.heal_power_save(now=4.0) is True  # mostly broken
+    assert device.calls == [("self.wifi.set_power_save", {"mode": "none"})]
+    status.update(completed_frames=23, replaced_incomplete_frames=30)
+    assert await service.heal_power_save(now=6.0) is False  # cooldown
+    assert service.status()["power_save_heals"] == 1
+    await service.release()
+
+
+@pytest.mark.asyncio
+async def test_heal_power_save_backs_off_when_mode_was_already_set() -> None:
+    device = RecordingCameraDevice()
+    service = CameraStreamService(device, LatestCameraFrameStore())
+    await service.acquire(fps=10, quality=40)
+
+    async def unchanged(name: str, arguments: dict[str, object]):
+        device.calls.append((name, arguments))
+        return {"ok": True, "previous": "none", "current": "none"}, None
+
+    device.call_tool = unchanged  # type: ignore[method-assign]
+    status = device.datagram_status
+    status.update(completed_frames=0, replaced_incomplete_frames=0)
+    await service.heal_power_save(now=0.0)
+    status.update(completed_frames=5, replaced_incomplete_frames=15)
+    assert await service.heal_power_save(now=2.0) is True
+    assert service.status()["power_save_heal_cooldown_s"] == 10.0
+    status.update(completed_frames=10, replaced_incomplete_frames=30)
+    assert await service.heal_power_save(now=8.0) is False  # within 10 s
+
+
+@pytest.mark.asyncio
+async def test_heal_escalates_a_scan_lease_when_light_power_save_loses_frames() -> None:
+    device = RecordingCameraDevice()
+    service = CameraStreamService(device, LatestCameraFrameStore())
+    await service.acquire(fps=2, quality=40, low_latency=False)
+    device.calls.clear()
+
+    status = device.datagram_status
+    status.update(completed_frames=0, replaced_incomplete_frames=0)
+    await service.heal_power_save(now=0.0)
+    status.update(completed_frames=1, replaced_incomplete_frames=8)
+    assert await service.heal_power_save(now=2.0) is True
+
+    assert device.calls == [("self.wifi.set_power_save", {"mode": "none"})]
+    assert service.status()["wifi_lease_mode"] == "none"
+    await service.release()
+    assert device.calls[-1][0] == "self.wifi.set_power_save"  # restores the saved mode
+    assert service.status()["wifi_lease_mode"] is None

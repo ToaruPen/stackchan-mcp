@@ -240,6 +240,17 @@ class Gateway:
                 logger.info("voice mode auto-started: engine=%s", status.get("engine"))
             except Exception as exc:
                 logger.warning("voice mode auto-start failed: %s", exc)
+
+        from .autonomy import autonomy_requested
+
+        if autonomy_requested():
+            try:
+                from .autonomy import start_autonomy
+
+                status = await start_autonomy(self)
+                logger.info("autonomy auto-started: speech=%s", status.get("speech"))
+            except Exception as exc:
+                logger.warning("autonomy auto-start failed: %s", exc)
         logger.info(
             "Gateway started: WS on %s:%d, capture on %s:%d, vision_url=%s",
             host, ws_port, host, capture_port, self.vision_url,
@@ -247,6 +258,13 @@ class Gateway:
 
     async def stop(self) -> None:
         """Stop the gateway."""
+        try:
+            from .autonomy import stop_autonomy
+
+            await stop_autonomy()
+        except Exception as exc:  # pragma: no cover - defensive shutdown guard
+            logger.warning("autonomy shutdown failed: %s", exc)
+
         try:
             from .voice import stop_voice_mode
 

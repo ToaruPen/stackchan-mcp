@@ -49,7 +49,7 @@
 |---|---|---|
 | `get_status` | ゲートウェイ接続状態 | ✅ |
 | `get_device_info` | ESP32 デバイス状態 (バッテリー/音量/WiFi 等) | ✅ |
-| `take_photo(question?)` | カメラ撮影 → JPEG 保存 → パス + インライン画像ブロック返す | ✅ |
+| `take_photo(question?)` | カメラ撮影 → JPEG 保存 → パス + インライン画像ブロック返す。カメラ映像を流している間（顔追従）は、次に届いたコマを使う | ✅ |
 | `camera_stream(action, fps?, quality?)` | 最新JPEG 1枚だけをメモリに保持するstreamを参照数管理（`start` / `stop` / `status`）。画像はディスクへ保存しない | ✅ |
 | `stackchan_face_follow(action)` | gateway所有の人物追従を開始・状態取得・停止（`start` / `status` / `stop`）。camera frame、PINTO推論、controller、latest-only head laneはすべて `stackchan-mcp` 内に置き、MCP hostへ組み込まない。`[face-follow]` extraと `STACKCHAN_FACE_FOLLOW_MODEL` が必要 | ✅ |
 | `set_volume(volume)` | スピーカー音量 (0-100) | ✅ |
@@ -79,6 +79,7 @@
 | `stackchan_follow_pose_stream(action, url, ...)` | 任意の外部 WebSocket pose-stream を購読し、 受信した `yaw` / `pitch` フレームに対して 1:1 で首を追従させる（SCS0009 動作範囲内、 yaw ±90°、 pitch 5..85°）。 `action` は `start` / `stop` / `status` を切替。 軸反転、 pitch センター offset、 ダウンサンプル、 角速度クランプ、 exponential backoff 付き reconnect を内包し、 初期姿勢はデバイス側から seed することで初回フレームから角速度クランプが実サーボ位置を基準に効きます。 上流サーバ側のプロトコル（zero-offset コマンド、 ソース選択、 トランスポート）は本 gateway のスコープ外。 | ✅ |
 | `upgrade_firmware(firmware_path, timeout?)` | 手元の `xiaozhi.bin` を USB ケーブルなしで Wi-Fi 越しに書き込む。ESP32-S3 用の `xiaozhi` イメージで、このボード向け、SHA-256 が正しく、OTA 領域に収まるものでなければ、機体に送る前に gateway が断る。通れば推測できない短命の URL で1回だけ配り、再起動を待って動いているイメージを確かめる。[Wi-Fi 越しの更新](#wi-fi-越しの更新-usb-なし) を参照 | ✅ |
 | `stackchan_follow_led_stream(action, url, target, ...)` | 任意の外部 WebSocket LED-frame stream を購読し、検証済みの `colors` フレームをベース部 12 LED または Port B WS2812 strip に転送する。`event` フレームは rate gate を bypass し、`continuous` フレームは `max_fps` で制限される | ✅ |
+| `music_play(query?, video_id?)` / `music_control(action, volume?)` / `music_now_playing()` | Pear Desktop 経由で、PC の YouTube Music を再生・操作する。ロボットに話しかけている間は音楽を下げる。[YouTube Music を流す](#オプション-youtube-music-を流すpear-desktop) を参照 | ✅ |
 
 詳細スキーマは `gateway/README.md` 参照。
 
@@ -379,6 +380,27 @@ ONNX modelを明示指定します。
 uv tool install 'stackchan-mcp[face-follow]'
 export STACKCHAN_FACE_FOLLOW_MODEL=/absolute/path/to/model.onnx
 ```
+
+使えるPINTOのmodelは2系統で、ファイル名で見分けます。
+
+- YOLO Wholebody（ファイル名に `wholebody` を含むもの）。たとえば
+  [PINTO0309/YOLO](https://github.com/PINTO0309/YOLO/releases) の `wholebody25`
+  リリースにある `yolov9_s_wholebody34_post_0100_1x3x640x640.onnx`（29 MB、MIT）。
+  441より新しく精度も高く、Sサイズはデスクトップの CPU で1フレーム約 90 ms です。
+  最終的な枠を返す `*_post_*` 版を使ってください。
+- 441 YOLOX-Body-Head-Hand-Face。たとえば
+  `yolox_s_body_head_hand_face_dist_0189_0.4952_post_1x3x256x320.onnx`。
+
+誰もいない間は電池を節約します。頭や顔が20秒見えず、首が正面に戻ったら、首の制御レーンを
+手放し（サーボへの指示が止まるので、画面も時間で消えます）、カメラを 2 fps に落として機体の
+Wi-Fi が省電力に入れるようにします。その画像に頭か顔が映ると、全速（10 fps、Wi-Fi 省電力なし）
+に戻ります（4 秒以内に2回映ったとき）。省電力で画像の大半が欠けるネットワークでは、Wi-Fi の省電力を切ります。`stackchan_face_follow` の状態の `power` で確認できます。
+画像は JPEG 品質 40 です。品質 60 では、音声モードがマイク音声を送っている間、約7割の画像が欠けて届きました。
+
+NVIDIA の GPU があれば、`[face-follow]` の代わりに `[face-follow-cuda]` を入れてください（両方は入れられません）。
+RTX 4070 では1フレームの推論が約 90 ms から約 20 ms になります（毎秒10枚程度だと GPU が低クロックのままで約 55 ms）。CUDA 12 / cuDNN 9 の wheel は
+`stt-faster-whisper-cuda` と共通です。`STACKCHAN_FACE_FOLLOW_DEVICE` は `auto`（使えれば GPU）、`cpu`、`cuda`
+のいずれかで、検出器の状態の `provider` に実際に使っているものが出ます。
 
 gatewayがmodelを自動downloadしたり、別modelへfallbackしたりすることはありません。
 GUIから起動するMCP hostはshellで `export` した変数を継承しないことがあるため、上記の
@@ -694,6 +716,7 @@ export STACKCHAN_TTS_ENGINE=fish-audio
 | `STACKCHAN_TTS_OUTPUT` | `device` | `device`（ロボット）、`speaker`（PC のスピーカー。ロボットは口パク）、`both`（両方） |
 | `STACKCHAN_TTS_SPEAKER` | _（システム既定の出力）_ | PC の出力名の一部。大文字小文字は区別しません（例: `PartyBox`） |
 | `STACKCHAN_TTS_SPEAKER_DELAY_MS` | `200` | スピーカーが鳴り始めてからロボットの口を動かすまでの待ち時間。スピーカーの遅れ（Bluetooth はおよそ 100〜300 ms）に合わせます |
+| `STACKCHAN_VOICE_ECHO_TAIL_MS` | `200` | 音声モードで、PC スピーカーの再生が終わってからもマイクの音を無音にしておく時間。ロボットが自分の声を聞き取らないようにします。まだ自分に返事をするときは長くします |
 
 スピーカーを開けないとき（未接続・名前が見つからない）は、いつもどおり
 ロボットから声を出し、理由を gateway のログに残します。ロボットに触れたり
@@ -771,7 +794,7 @@ Vosk・whisper.cpp・他のクラウドサービス等を `listen` API を変え
 - 名前と用件を続けて話す（「スタックチャン、今日の天気は？」）。
 - 名前を呼び、8秒以内に用件を話す。
 
-用件は JSON でフック URL に POST されます。受け取った側は `say` で返事ができます（例: Claude Code に尋ねるローカルのエージェント）。名前が聞こえると顔が「surprised」になり、用件を処理している間は「thinking」になります。ロボットがしゃべっている最中に終わった発話は無視するので、自分の声には反応しません。呼びかけとして使われた名前だけに反応します。名前が発話の先頭（「はい」「ねえ」などの前置きのあとでもよい）にあって助詞が続かない場合か、名前の直後に句読点・空白・文末が来る場合です。そのため「スタックチャンって知ってる？」には反応しません。1文字違い（「スタッフちゃん」）も同じ条件で受け付けます。`voice_mode_status` の `recent` に直近の発話が、`wake_log` に反応した発話と聞き取った名前が残ります。
+用件は JSON でフック URL に POST されます。受け取った側は `say` で返事ができます（例: Claude Code に尋ねるローカルのエージェント）。音声モード自身は反応しません。表情・返事・動きは受け取った側のエージェントに任せます。ロボットがしゃべっている最中に終わった発話は無視するので、自分の声には反応しません。呼びかけとして使われた名前だけに反応します。名前が発話の先頭（「はい」「ねえ」などの前置きのあとでもよい）にあって助詞が続かない場合か、名前の直後に句読点・空白・文末が来る場合です。そのため「スタックチャンって知ってる？」には反応しません。1文字違い（「スタッフちゃん」）も同じ条件で受け付けます。`voice_mode_status` の `recent` に直近の発話が、`wake_log` に反応した発話と聞き取った名前が残ります。
 
 音声モードは特定のエンジンに依存しません。ゲートウェイの STT エンジンを、共通のストリーミング入口（`stackchan_mcp.stt.open_utterance_stream`）を通して使います。
 
@@ -787,7 +810,7 @@ Vosk・whisper.cpp・他のクラウドサービス等を `listen` API を変え
 | `STACKCHAN_VOICE_STT_MODEL` | エンジンの既定 | エンジンごとのモデル |
 | `STACKCHAN_VOICE_ALWAYS_STREAM` | 未設定 | 既定では、ストリーミングに対応したエンジンの接続を、話し声がする間だけ開きます。音量で判定し、話し始めの 0.5 秒前から送り、話し終えて 2 秒で閉じます。Soniox の課金は話している時間だけになります。`1` にすると、常に接続したままにします |
 | `STACKCHAN_VOICE_CONVERSATION_S` | `20` | ロボットが返事をしたあと、この秒数のうちに話した言葉は名前なしでも依頼として扱います。`0` で無効 |
-| `STACKCHAN_VOICE_ACK_PHRASES` | `うん！,えっとね` | 呼ばれた直後、返事を作っている間にすぐ言う短い相づち（開始時に一度だけ合成するので待たずに鳴ります）。`off` で無効 |
+| `STACKCHAN_VOICE_ACK_PHRASES` | （なし） | 呼ばれた直後、エージェントが返事を作っている間に順番に言う短い相づち（カンマ区切り。開始時に一度だけ合成するので待たずに鳴ります）。話の内容は見ません |
 | `STACKCHAN_VOICE_ENDPOINT_MS` | エンジンの既定（Soniox は 1000） | どれだけ黙ったら話し終わりとみなすか。短くすると早く返事しますが、間を置いた文が途中で切れることがあります |
 | `STACKCHAN_VOICE_WAKE_WORDS` | `スタックチャン,スタックちゃん,すたっくちゃん,stackchan,stack chan` | 呼び名（カンマ区切り） |
 | `STACKCHAN_VOICE_HOOK_URL` | 未設定 | `{"type": "voice_command", "text", "utterance", "engine", "device_id", "at"}` を受け取る URL |
@@ -795,6 +818,71 @@ Vosk・whisper.cpp・他のクラウドサービス等を `listen` API を変え
 | `SONIOX_API_KEY` | 未設定 | Soniox の API キー。モデルは `STACKCHAN_SONIOX_MODEL` で選びます（既定は `stt-rt-v6`） |
 
 ツール: `voice_mode_start`（任意で `engine`、`wake_words`、`restart`）、`voice_mode_stop`、`voice_mode_status`。音声モードがマイクを使っている間は、`listen()` と beat mode は断られます。
+
+#### リアルタイム音声エージェント向けのマイク中継
+
+音声のまま会話するモデルにつなぐエージェントは、発話ごとの文字ではなく、マイクの音をそのまま流して受け取る必要があります。HTTP デーモンは WebSocket `ws://<host>:<port>/voice/relay` でそれを提供します。Host と Origin の確認、ベアラートークンは `/mcp` と同じです。クライアントがつながっている間、gateway はデバイスのマイクを開いたままにして、次を送ります。
+
+- バイナリメッセージ：PCM（符号付き 16 ビット・リトルエンディアン、モノラル、16 kHz）。デバイスの 60 ms フレームごとに 1 つ
+- テキストメッセージ（JSON）：最初に `{"type": "hello", "sample_rate", "channels", "format"}` を 1 回、その後はロボットが話し始めたときと話し終えたときに `{"type": "speaking", "active": true|false}`
+
+エージェントの返事は、これまでどおり `say` で話させます。中継は半二重です。デバイスは音声の再生中は聞き取りをせず、エージェントは `speaking` の知らせを見て、その間の入力を止められます（PC スピーカーの音はマイクに届くため）。同時に使えるクライアントは 1 つで、2 つ目は close コード 4409 で断られます。クライアントがつながっている間は音声モードを止め、離れたら再開します。自律発話も控えます。
+
+人がいつも話している部屋では、音声のまま会話するモデルの区切り検出が発話の終わりを見つけられないことがあります。その場合は `?mode=commands` を付けてつないでください。この形では音は送りません。音声モードがマイクと呼び名の聞き取りを受け持ち、ロボットへの頼みごとを聞き取るたびに、`STACKCHAN_VOICE_HOOK_URL` ではなくエージェントへ `{"type": "voice_command", "text", "utterance"}` を送ります。最初の知らせは `{"type": "hello", "mode": "commands"}` で、`speaking` の知らせも届きます。音声モードが止まっていた場合は、つながっている間だけ動かします。
+
+### オプション: 自律モード（顔を向く・自分から話す）
+
+自律モードを有効にすると、ゲートウェイが次のことを自分で行います。
+
+- 機体がつながっている間は顔追従（`stackchan_face_follow`）を動かし続け、見つけた顔のほうへ首を向けます。機体がつなぎ直したら顔追従も開き直します。`STACKCHAN_FACE_FOLLOW_MODEL` と `[face-follow]` extra が必要です（「人物追従のセットアップ」参照）。モデルがなければ顔追従は使わず、話すことだけをします。
+- しばらく誰もいなかったところに顔が映ったら、あいさつします。
+- 数分おきに、自分から一言話します。顔追従が動いているときは、最近顔が見えていた場合だけ話します。
+
+話す内容は、フック URL があればフックに任せます。`{"type": "autonomous_speech", "reason": "face_seen" | "idle", "prompt", "face_visible", "device_id", "at"}` を POST するので、受け取った側が `prompt`（状況の説明）をもとに返事を作り、`say` で話します。`text` を含めないので、`voice_command` だけを扱う古い受け手は無視します。フックがなければ、ロボットは自分からは話さず、顔を追うだけです。ロボットが話している間と、誰かが話しかけた・ロボットが話した直後（45 秒）は黙っています。
+
+| 変数 | 既定値 | 内容 |
+|---|---|---|
+| `STACKCHAN_AUTONOMY` | 未設定 | `on` にすると、ゲートウェイの起動と同時に開始します |
+| `STACKCHAN_AUTONOMY_SPEECH` | `auto` | `auto` か `hook`（フックがあればフック）、`off`（話さず、顔追従だけ） |
+| `STACKCHAN_AUTONOMY_FACE_FOLLOW` | `on` | `off` にすると顔追従を動かしません |
+| `STACKCHAN_AUTONOMY_GREET` | `on` | `off` にすると顔が来てもあいさつしません |
+| `STACKCHAN_AUTONOMY_ABSENT_S` | `60` | この秒数より長く誰も見えなかったあとに来た顔だけにあいさつします |
+| `STACKCHAN_AUTONOMY_GREET_COOLDOWN_S` | `300` | あいさつの最短間隔（秒） |
+| `STACKCHAN_AUTONOMY_CHATTER_MIN_S` / `_MAX_S` | `300` / `900` | 自分から話す間隔（秒）。この範囲でランダムに決めます。`0` で話さない |
+| `STACKCHAN_AUTONOMY_CHATTER_NEEDS_FACE` | `on` | `off` にすると、顔が見えていなくても話します |
+| `STACKCHAN_AUTONOMY_HOOK_URL` | `STACKCHAN_VOICE_HOOK_URL` | 自律発話だけ別の URL に送るとき |
+
+ツール: `autonomy_start`（任意で `restart`）、`autonomy_stop`、`autonomy_status`。自律モードが始めた顔追従は、自律モードを止めると止まります。自律モードの間に `stackchan_face_follow(action="stop")` で止めても、自律モードがまた開始します。
+
+### オプション: YouTube Music を流す（Pear Desktop）
+
+ロボットに曲を頼むと、PC で流れます。ゲートウェイは [Pear Desktop](https://github.com/pear-devs/pear-desktop)（旧 th-ch/youtube-music、MIT）を操作します。Pear Desktop は、公式の YouTube Music Web プレイヤーを包んだデスクトップアプリです。再生は自分のログイン済みセッションで行うので、YouTube Music Premium もそのまま使えます。音はロボットではなく、PC の出力デバイスから出ます。ゲートウェイが Google アカウントを扱ったり、音声をダウンロードしたりすることはありません。
+
+ゲートウェイを動かす PC での準備:
+
+1. Pear Desktop をインストールし（Windows なら `winget install th-ch.YouTubeMusic`）、YouTube Music にログインします。
+2. **プラグイン > API Server** をオンにします。既定のポートは 26538 です。ホスト名を `127.0.0.1` にすると、LAN のほかの機器からは操作できなくなります。
+3. ゲートウェイを再起動します。最初の音楽コマンドで、Pear Desktop にクライアント `stackchan-mcp` を許可するかのダイアログが出るので、一度だけ許可します。トークンは `~/.stackchan/pear-desktop-token.json` に保存するので、再起動しても聞き直しません。会話中に音楽を下げる処理はダイアログを出さず、最初の音楽コマンドのあとから働きます。
+
+| ツール | 内容 |
+|---|---|
+| `music_play(query?, video_id?)` | 曲を検索して一番上の候補をすぐ再生します。`video_id` を渡すとその動画を再生します。どちらもなければ再開します。曲名と「アーティスト・アルバム・長さ」の行を返すので、ロボットが何を流したか言えます。 |
+| `music_control(action, volume?)` | `pause`、`resume`、`toggle`、`next`、`previous`（前の曲。YouTube Music のボタンは数秒再生した曲だと頭に戻るだけなので、そのときは2回押す）、`mute`（切り替え）、または `volume`（`volume` に 0〜100。プレイヤーの音量スライダーの値） |
+| `music_now_playing()` | 曲名、アーティスト、アルバム、`videoId`、`isPaused`、`elapsedSeconds`、`songDuration`、`url`、`player_volume`、`muted` |
+
+`player_volume` はプレイヤー内部の音量で、YouTube Music がスライダーの値から曲線で決めています。スライダー 60 は約 29、100 は 100 と読めます。YouTube Music が動画を流す設定だと、`videoId` は `music_play` が入れた曲の MV 版になることがあります。キューが終わったあとで曲を流し直すと、流れているのに `isPaused` が `true` のままになることがあります。
+
+音声モードがオンのときは、誰かがロボットを呼ぶか何か頼むと音楽を下げ、返事を作っている間とロボットが話している間は下げたままにし、返事が終わって少したつと元の音量に戻します。下げている間に音量を設定した場合は、その音量を残します。Pear Desktop が動いていなければ何もしません。音楽を下げるのは、音声認識が依頼を聞き終えてからです。そのため、話し始めの言葉の間は元の音量のままです。
+
+| 変数 | 既定値 | 内容 |
+|---|---|---|
+| `STACKCHAN_MUSIC_URL` | `http://127.0.0.1:26538` | Pear Desktop の API Server |
+| `STACKCHAN_MUSIC_CLIENT_ID` | `stackchan-mcp` | ゲートウェイが Pear Desktop に許可を求めるクライアント ID |
+| `STACKCHAN_MUSIC_TOKEN_FILE` | `~/.stackchan/pear-desktop-token.json` | Pear Desktop から受け取ったトークンの保存先（再起動しても使い続ける） |
+| `STACKCHAN_MUSIC_DUCK` | オン | `off` にすると、話しかけても音楽を下げません |
+| `STACKCHAN_MUSIC_DUCK_LEVEL` | `30` | 下げている間の音量スライダーの値（30 で全開の約 1/12 の大きさ） |
+| `STACKCHAN_MUSIC_DUCK_RELEASE_S` | `1.5` | ロボットが話し終えてから音楽を戻すまでの秒数 |
+| `STACKCHAN_MUSIC_DUCK_REPLY_WAIT_S` | `20` | 依頼のあと返事がないとき、音楽を下げておく最長の秒数 |
 
 ### 6. オプション: イベント通知の有効化
 

@@ -51,33 +51,11 @@ def _keep_segment(seg: Any) -> bool:
         and getattr(seg, "compression_ratio", 0.0) <= MAX_COMPRESSION_RATIO
     )
 
-_cuda_dll_dirs_added = False
-
-
 def _add_cuda_dll_dirs() -> None:
-    """On Windows, let CTranslate2 find cuBLAS / cuDNN from NVIDIA's pip wheels.
+    """On Windows, let CTranslate2 find cuBLAS / cuDNN from NVIDIA's pip wheels."""
+    from ..cuda_dlls import add_nvidia_dll_dirs
 
-    The ``stt-faster-whisper-cuda`` extra installs ``nvidia-cublas-cu12`` and
-    ``nvidia-cudnn-cu12``, which ship their DLLs under
-    ``site-packages/nvidia/<lib>/bin``. Windows does not search there, so add
-    those directories (and PATH, for libraries that load their dependencies
-    by name) once, before the first GPU model is created.
-    """
-    global _cuda_dll_dirs_added
-    if _cuda_dll_dirs_added or os.name != "nt":
-        return
-    _cuda_dll_dirs_added = True
-    try:
-        import nvidia  # type: ignore[import-not-found]
-    except ImportError:
-        return
-    for base in getattr(nvidia, "__path__", []):
-        for lib in ("cublas", "cudnn", "cuda_nvrtc"):
-            bin_dir = os.path.join(base, lib, "bin")
-            if os.path.isdir(bin_dir):
-                os.add_dll_directory(bin_dir)
-                os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
-                logger.debug("added CUDA DLL directory %s", bin_dir)
+    add_nvidia_dll_dirs()
 
 logger = logging.getLogger(__name__)
 

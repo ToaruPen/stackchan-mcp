@@ -27,8 +27,9 @@ from mcp.types import (
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
-from starlette.routing import Route
+from starlette.routing import Route, WebSocketRoute
 from starlette.types import Receive, Scope, Send
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from .notify_config import NotifyConfig
 from .queue import CommandQueue, QueueFull, QueueItem, build_queue_full_error
@@ -48,6 +49,13 @@ BYPASS_TOOLS = frozenset(
         "voice_mode_start",
         "voice_mode_stop",
         "voice_mode_status",
+        "autonomy_start",
+        "autonomy_stop",
+        "autonomy_status",
+        # Music runs in Pear Desktop on the PC, so it works without a device.
+        "music_play",
+        "music_control",
+        "music_now_playing",
     }
 )
 MCP_HTTP_ALLOWED_HOSTS_ENV = "MCP_HTTP_ALLOWED_HOSTS"
@@ -55,6 +63,9 @@ AUTH_FAILURE_MESSAGE = "Unauthorized: missing or invalid bearer token"
 HOST_FAILURE_MESSAGE = "Forbidden: invalid Host header"
 ORIGIN_FAILURE_MESSAGE = "Forbidden: invalid Origin header"
 CAMERA_HTTP_PATHS = frozenset({"/camera/latest", "/camera/status"})
+VOICE_RELAY_PATH = "/voice/relay"
+#: WebSocket close code when another client already holds the voice relay.
+VOICE_RELAY_BUSY_CODE = 4409
 NON_LOOPBACK_TOKEN_REQUIRED_MESSAGE = (
     "stackchan-mcp: refusing non-loopback MCP_HTTP_HOST without "
     "STACKCHAN_TOKEN or BEARER_TOKEN"
@@ -199,6 +210,38 @@ def build_app(
     async def camera_status(_request: Request) -> JSONResponse:
         return JSONResponse(gateway.esp32.camera_frames.status())
 
+    async def voice_relay(websocket: WebSocket) -> None:
+        from .voice.relay import RELAY_MODES, relay_active, run_relay_session
+
+        mode = websocket.query_params.get("mode", "audio")
+        if mode not in RELAY_MODES:
+            await websocket.close(code=1003, reason=f"mode must be one of {', '.join(RELAY_MODES)}")
+            return
+        if relay_active():
+            await websocket.close(code=VOICE_RELAY_BUSY_CODE)
+            return
+        await websocket.accept()
+
+        async def send_pcm(pcm: bytes) -> None:
+            await websocket.send_bytes(pcm)
+
+        async def send_event(event: dict[str, Any]) -> None:
+            await websocket.send_text(json.dumps(event))
+
+        async def wait_closed() -> None:
+            # The client sends nothing yet; reading only notices it leaving.
+            with contextlib.suppress(WebSocketDisconnect):
+                while True:
+                    message = await websocket.receive()
+                    if message["type"] == "websocket.disconnect":
+                        return
+
+        if not await run_relay_session(gateway, send_pcm, send_event, wait_closed(), mode=mode):
+            await websocket.close(code=VOICE_RELAY_BUSY_CODE)
+            return
+        with contextlib.suppress(Exception):
+            await websocket.close()
+
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette):
         dispatcher_task: asyncio.Task[None] | None = None
@@ -227,6 +270,7 @@ def build_app(
         Route("/status", endpoint=status, methods=["GET"]),
         Route("/camera/latest", endpoint=camera_latest, methods=["GET"]),
         Route("/camera/status", endpoint=camera_status, methods=["GET"]),
+        WebSocketRoute(VOICE_RELAY_PATH, endpoint=voice_relay),
     ]
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.command_queue = queue
@@ -429,6 +473,9 @@ class _GuardedASGIApp:
         self.state = app.state
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            await self._guard_websocket(scope, receive, send)
+            return
         if scope["type"] != "http":
             await self._app(scope, receive, send)
             return
@@ -462,6 +509,21 @@ class _GuardedASGIApp:
                 )(scope, receive, send)
                 return
 
+        await self._app(scope, receive, send)
+
+    async def _guard_websocket(self, scope: Scope, receive: Receive, send: Send) -> None:
+        websocket = WebSocket(scope, receive, send)
+        allowed = (
+            _is_allowed_host_header(websocket.headers.get("host"), self._allowed_hosts)
+            and _is_allowed_origin(websocket.headers.get("origin"), self._allowed_hosts)
+            and (
+                not self._token
+                or websocket.headers.get("authorization") == f"Bearer {self._token}"
+            )
+        )
+        if not allowed:
+            await websocket.close(code=1008)
+            return
         await self._app(scope, receive, send)
 
     async def router_startup(self) -> None:

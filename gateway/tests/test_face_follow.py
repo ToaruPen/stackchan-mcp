@@ -10,6 +10,9 @@ from stackchan_mcp.face_follow import (
     FaceFollowMetrics,
     FaceFollowService,
     HeadPose,
+    IDLE_AFTER_MS,
+    IDLE_CAMERA_FPS,
+    TRANSPORT_LOST_HOME_TIMEOUT_MS,
     TargetObservation,
     advance_attention,
 )
@@ -30,7 +33,7 @@ def _detection(center_x: float, center_y: float) -> AttentionDetection:
     )
 
 
-def test_controller_uses_confirmed_pose_dead_zone_gain_direction_and_four_degrees() -> None:
+def test_controller_uses_confirmed_pose_dead_zone_gain_direction_and_eight_degrees() -> None:
     transition = advance_attention(
         AttentionState(),
         now_ms=1_000,
@@ -44,7 +47,7 @@ def test_controller_uses_confirmed_pose_dead_zone_gain_direction_and_four_degree
     assert transition.target is not None
     assert transition.target.horizontal_error == pytest.approx(0.3)
     assert transition.effect.kind == "move"
-    assert transition.effect.pose == HeadPose(yaw=14, pitch=27)
+    assert transition.effect.pose == HeadPose(yaw=18, pitch=27)
 
 
 def test_controller_holds_inside_release_zone_after_becoming_centered() -> None:
@@ -151,7 +154,7 @@ def test_controller_reacquires_from_confirmed_pose_during_home_recovery() -> Non
     )
 
     assert reacquired.state.mode == "track"
-    assert reacquired.effect == AttentionEffect("move", HeadPose(20, 32))
+    assert reacquired.effect == AttentionEffect("move", HeadPose(24, 31))
 
 
 def test_controller_stays_in_acquire_without_a_target() -> None:
@@ -182,8 +185,8 @@ def test_controller_rebases_each_move_on_supplied_confirmed_pose() -> None:
         detections=[_detection(0.9, 0.5)],
     )
 
-    assert first.effect.pose == HeadPose(4, 33)
-    assert second.effect.pose == HeadPose(4, 33)
+    assert first.effect.pose == HeadPose(8, 33)
+    assert second.effect.pose == HeadPose(8, 33)
 
 
 def test_metrics_decompose_initial_acquisition_and_longest_reacquisition_gap() -> None:
@@ -262,7 +265,7 @@ def test_metrics_record_vertical_loss_origin_and_axis_step_limits_once() -> None
     metrics.record_target_diagnostics(
         target,
         current_pose=HeadPose(0, 33),
-        effect=AttentionEffect("move", HeadPose(0, 37)),
+        effect=AttentionEffect("move", HeadPose(0, 41)),
     )
     metrics.record_outcome("target_selected", now_ms=100)
     metrics.record_outcome("no_candidate", now_ms=200)
@@ -290,9 +293,9 @@ def test_metrics_record_vertical_loss_origin_and_axis_step_limits_once() -> None
         "loss_after_pitch_step_limit": 1,
         "last_target": {
             "current_pitch": 33,
-            "commanded_pitch": 37,
+            "commanded_pitch": 41,
             "yaw_step": 0,
-            "pitch_step": 4,
+            "pitch_step": 8,
         },
     }
 
@@ -315,8 +318,11 @@ class FakeCameraStream:
         self.events = events
         self.running = False
 
-    async def acquire(self, *, fps: int, quality: int) -> dict[str, object]:
+    async def acquire(
+        self, *, fps: int, quality: int, low_latency: bool = True
+    ) -> dict[str, object]:
         self.events.append(("camera_acquire", fps, quality))
+        self.low_latency = low_latency
         self.running = True
         return self.status()
 
@@ -470,18 +476,20 @@ async def test_service_owns_fixed_camera_lane_and_safe_home_lifecycle() -> None:
     await asyncio.sleep(0)
 
     assert started["phase"] == "running"
+    assert service.phase == "running"
+    assert service.target_visible is False
     assert events[:3] == [
         (
             "device",
             "self.robot.set_head_angles",
             {"yaw": 0, "pitch": 33, "speed_dps": 90},
         ),
-        ("camera_acquire", 20, 60),
+        ("camera_acquire", 10, 40),
         (
             "lane_start",
             {
                 "rate_hz": 10.0,
-                "max_step_deg": 4.0,
+                "max_step_deg": 8.0,
                 "max_pending_age_ms": 180,
                 "speed_dps": 90,
             },
@@ -490,6 +498,7 @@ async def test_service_owns_fixed_camera_lane_and_safe_home_lifecycle() -> None:
 
     stopped = await service.stop()
     assert stopped["phase"] == "stopped"
+    assert service.phase == "stopped"
     assert [(item[0], item[2].get("pitch") if item[0] == "device" else None) for item in events[-4:]] == [
         ("lane_stop", None),
         ("device", 37),
@@ -549,7 +558,7 @@ async def test_service_tick_uses_latest_fresh_frame_and_submits_one_absolute_tar
     await service._run_tick(service._generation)
 
     assert detector.frames == [b"jpeg"]
-    assert lane.updates == [(lane.lease_id, 1, 4, 33)]
+    assert lane.updates == [(lane.lease_id, 1, 8, 33)]
     status = service.status()
     assert status["frames_processed"] == 1
     assert status["target_frames"] == 1
@@ -614,7 +623,7 @@ async def test_service_recovers_home_when_observations_are_unavailable(
 
     loss_frame = {
         "frame_wait_timeout": None,
-        "frame_stale": _frame(sequence=2, received_monotonic_ms=600),
+        "frame_stale": _frame(sequence=2, received_monotonic_ms=550),
         "inference_error": _frame(sequence=2, received_monotonic_ms=850),
     }[loss_outcome]
     lane = FakeHeadLane(events)
@@ -637,10 +646,18 @@ async def test_service_recovers_home_when_observations_are_unavailable(
     clock_ms = 850
     await service._run_tick(service._generation)
 
+    # No frame (or no usable frame) is not evidence that the person left:
+    # hold instead of swinging home after 750 ms.
     status = service.status()
-    assert lane.updates == [(lane.lease_id, 1, 0, 33)]
-    assert status["attention"] == {"mode": "recover", "target_visible": False}
+    assert lane.updates == []
+    assert status["attention"] == {"mode": "hold", "target_visible": False}
     assert status["metrics"]["outcomes"][loss_outcome] == 1
+
+    # Only after a long gap does the head go home.
+    clock_ms = 100 + TRANSPORT_LOST_HOME_TIMEOUT_MS
+    await service._run_tick(service._generation)
+    assert lane.updates == [(lane.lease_id, 1, 0, 33)]
+    assert service.status()["attention"] == {"mode": "recover", "target_visible": False}
     await service.stop()
 
 
@@ -680,8 +697,8 @@ async def test_service_coalesces_a_reversed_target_into_the_pending_lane() -> No
     await service._run_tick(service._generation)
 
     assert lane.updates == [
-        (lane.lease_id, 1, 4, 33),
-        (lane.lease_id, 2, -4, 33),
+        (lane.lease_id, 1, 8, 33),
+        (lane.lease_id, 2, -8, 33),
     ]
     assert service.status()["metrics"]["stage_ms"]["capture_to_command_ms"][
         "count"
@@ -768,3 +785,259 @@ async def test_service_stop_finishes_cleanup_when_caller_is_cancelled() -> None:
     assert status["phase"] == "stopped"
     assert status["camera"]["running"] is False
     assert status["safety"]["home_commanded"] is True
+
+
+class AnyTimeoutFrameStore(FakeFrameStore):
+    """Frame store that accepts the idle observation interval too."""
+
+    def __init__(self, frames: list[CameraFrame | None] | None = None) -> None:
+        super().__init__(frames)
+        self.timeouts: list[float] = []
+
+    async def wait_for_frame(
+        self, *, after_sequence: int | None, timeout_s: float
+    ) -> CameraFrame | None:
+        self.timeouts.append(timeout_s)
+        self.after_sequences.append(after_sequence)
+        return self.frames.pop(0) if self.frames else None
+
+
+class SwitchingDetector:
+    def __init__(self) -> None:
+        self.detections: list[AttentionDetection] = []
+
+    async def detect(self, _jpeg: bytes) -> list[AttentionDetection]:
+        return list(self.detections)
+
+
+def _power_service(
+    events: list[tuple[object, ...]],
+    frames: AnyTimeoutFrameStore,
+    lane: FakeHeadLane,
+    clock: list[int],
+    detector: SwitchingDetector | None = None,
+) -> tuple[FaceFollowService, FakeCameraStream]:
+    camera = FakeCameraStream(events)
+    service = FaceFollowService(
+        device=FakeDevice(events),
+        camera_stream=camera,
+        frames=frames,
+        head_lane=lane,
+        model_path=lambda: "/configured/model.onnx",
+        detector_loader=lambda _path: detector or SwitchingDetector(),
+        monotonic=lambda: clock[0] / 1_000,
+        sleep=_blocking_loop_sleep,
+    )
+    return service, camera
+
+
+@pytest.mark.asyncio
+async def test_service_goes_idle_after_nobody_is_seen() -> None:
+    events: list[tuple[object, ...]] = []
+    clock = [1_000]
+    lane = FakeHeadLane(events)
+    frames = AnyTimeoutFrameStore()
+    service, camera = _power_service(events, frames, lane, clock)
+    await service.start()
+
+    clock[0] = 1_000 + IDLE_AFTER_MS - 1
+    await service._run_tick(service._generation)
+    assert service.power_mode == "active"
+
+    events.clear()
+    clock[0] = 1_000 + IDLE_AFTER_MS
+    await service._run_tick(service._generation)
+
+    assert service.power_mode == "idle"
+    assert ("lane_stop",) in events
+    assert events[-2:] == [("camera_release",), ("camera_acquire", IDLE_CAMERA_FPS, 40)]
+    assert camera.low_latency is False
+    assert service.status()["power"]["camera_fps"] == IDLE_CAMERA_FPS
+
+    # Idle ticks wait for slower frames and never touch the head lane.
+    events.clear()
+    await service._run_tick(service._generation)
+    assert frames.timeouts[-1] == pytest.approx(0.5)
+    assert not [e for e in events if str(e[0]).startswith("lane")]
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_service_stays_active_while_head_is_away_from_home() -> None:
+    events: list[tuple[object, ...]] = []
+    clock = [1_000]
+    lane = FakeHeadLane(events)
+    service, _ = _power_service(events, AnyTimeoutFrameStore(), lane, clock)
+    await service.start()
+    lane.pose = {"yaw": 20, "pitch": 40}  # home move not confirmed yet
+
+    clock[0] = 1_000 + IDLE_AFTER_MS + 5_000
+    await service._run_tick(service._generation)
+
+    assert service.power_mode == "active"
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_idle_service_wakes_on_a_face() -> None:
+    events: list[tuple[object, ...]] = []
+    clock = [1_000]
+    lane = FakeHeadLane(events)
+    frames = AnyTimeoutFrameStore()
+    detector = SwitchingDetector()
+    service, camera = _power_service(events, frames, lane, clock, detector)
+    await service.start()
+    clock[0] = 1_000 + IDLE_AFTER_MS
+    await service._run_tick(service._generation)
+    assert service.power_mode == "idle"
+
+    # One detection is not enough to wake (could be a false positive).
+    clock[0] += 500
+    frames.frames.append(_frame(sequence=5, received_monotonic_ms=clock[0] - 100))
+    detector.detections = [_detection(0.5, 0.5)]
+    await service._run_tick(service._generation)
+    assert service.power_mode == "idle"
+
+    # A second one soon after wakes it; an old idle frame still counts.
+    clock[0] += 500
+    frames.frames.append(_frame(sequence=6, received_monotonic_ms=clock[0] - 600))
+    events.clear()
+    await service._run_tick(service._generation)
+
+    assert service.power_mode == "active"
+    kinds = [e[0] for e in events]
+    assert kinds.index("lane_start") < kinds.index("camera_release")
+    assert events[-2:] == [("camera_release",), ("camera_acquire", 10, 40)]
+    assert camera.low_latency is True
+    power = service.status()["power"]
+    assert power["idle_entries"] == 1 and power["active_entries"] == 1
+    assert power["idle_total_ms"] == 1_000
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_while_idle_homes_head_without_lane() -> None:
+    events: list[tuple[object, ...]] = []
+    clock = [1_000]
+    lane = FakeHeadLane(events)
+    service, _ = _power_service(events, AnyTimeoutFrameStore(), lane, clock)
+    await service.start()
+    clock[0] = 1_000 + IDLE_AFTER_MS
+    await service._run_tick(service._generation)
+
+    events.clear()
+    stopped = await service.stop()
+
+    assert stopped["phase"] == "stopped"
+    assert ("lane_stop",) not in events
+    assert [e[0] for e in events] == ["device", "device", "camera_release"]
+    assert stopped["power"]["mode"] == "active"
+
+
+def test_correction_is_added_to_the_pose_the_frame_was_taken_from() -> None:
+    # Face right of centre in a frame taken at yaw 0; the head has since
+    # turned to yaw 4. The target is yaw 0 + step, not yaw 4 + step.
+    transition = advance_attention(
+        AttentionState(),
+        now_ms=1_000,
+        current_pose=HeadPose(4, 33),
+        reference_pose=HeadPose(0, 33),
+        detections=[_detection(0.7, 0.5)],
+    )
+    assert transition.effect.kind == "hold"  # already there: no extra command
+
+
+def test_pose_history_returns_pose_in_effect_at_frame_time() -> None:
+    clock = [1_000]
+    service = FaceFollowService(
+        device=FakeDevice([]),
+        camera_stream=FakeCameraStream([]),
+        frames=FakeFrameStore(),
+        head_lane=FakeHeadLane([]),
+        model_path=lambda: "",
+        monotonic=lambda: clock[0] / 1_000,
+    )
+    service._remember_pose(HeadPose(0, 33))
+    clock[0] = 1_200
+    service._remember_pose(HeadPose(4, 33))
+    clock[0] = 1_400
+    service._remember_pose(HeadPose(8, 33))
+
+    assert service._pose_at(1_250, default=HeadPose(99, 33)) == HeadPose(4, 33)
+    assert service._pose_at(1_000, default=HeadPose(99, 33)) == HeadPose(0, 33)
+    assert service._pose_at(900, default=HeadPose(99, 33)) == HeadPose(99, 33)
+
+
+def test_correction_without_reference_pose_uses_current_pose() -> None:
+    transition = advance_attention(
+        AttentionState(),
+        now_ms=1_000,
+        current_pose=HeadPose(4, 33),
+        detections=[_detection(0.7, 0.5)],
+    )
+    assert transition.effect == AttentionEffect("move", HeadPose(8, 33))
+
+
+class MotionLane(FakeHeadLane):
+    """Head lane whose device reports the interpolator lagging behind."""
+
+    def __init__(self, events: list[tuple[object, ...]], actual: dict[str, int] | None) -> None:
+        super().__init__(events)
+        self.actual = actual
+        self.reads = 0
+
+    async def motion_status(self, lease_id: str) -> dict[str, object]:
+        self.reads += 1
+        if self.actual is None:
+            raise RuntimeError("cached_motion_state unsupported")
+        return {**self.actual, "target_yaw": self.pose["yaw"], "target_pitch": self.pose["pitch"], "moving": True}
+
+
+@pytest.mark.asyncio
+async def test_service_steers_from_the_actual_head_pose() -> None:
+    events: list[tuple[object, ...]] = []
+    lane = MotionLane(events, actual={"yaw": 2, "pitch": 33})
+    lane.pose = {"yaw": 8, "pitch": 33}  # commanded, the spring is still on its way
+    service = FaceFollowService(
+        device=FakeDevice(events),
+        camera_stream=FakeCameraStream(events),
+        frames=FakeFrameStore([_frame(sequence=1, received_monotonic_ms=1_000)]),
+        head_lane=lane,
+        model_path=lambda: "/configured/model.onnx",
+        detector_loader=lambda _path: FakeDetector([_detection(0.7, 0.5)]),
+        monotonic=lambda: 1.050,
+        sleep=_blocking_loop_sleep,
+    )
+    await service.start()
+
+    await service._run_tick(service._generation)
+
+    # Face 0.2 right of centre -> 4 degrees from where the head actually was.
+    assert lane.updates == [(lane.lease_id, 1, 6, 33)]
+    assert service.status()["reference_pose"] == {"actual": 1, "commanded": 0}
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_service_stops_reading_actual_pose_after_repeated_failures() -> None:
+    events: list[tuple[object, ...]] = []
+    lane = MotionLane(events, actual=None)
+    frames = [_frame(sequence=i, received_monotonic_ms=1_000) for i in range(1, 6)]
+    service = FaceFollowService(
+        device=FakeDevice(events),
+        camera_stream=FakeCameraStream(events),
+        frames=FakeFrameStore(frames),
+        head_lane=lane,
+        model_path=lambda: "/configured/model.onnx",
+        detector_loader=lambda _path: FakeDetector([_detection(0.5, 0.5)]),
+        monotonic=lambda: 1.050,
+        sleep=_blocking_loop_sleep,
+    )
+    await service.start()
+
+    for _ in range(5):
+        await service._run_tick(service._generation)
+
+    assert lane.reads == 3
+    assert service.status()["reference_pose"] == {"actual": 0, "commanded": 5}
+    await service.stop()

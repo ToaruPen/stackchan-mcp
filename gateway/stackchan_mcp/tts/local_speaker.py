@@ -16,6 +16,9 @@ Settings (environment):
 * ``STACKCHAN_TTS_SPEAKER_DELAY_MS``: how long the robot's mouth waits
   after PC playback starts, to make up for the speaker's own latency
   (Bluetooth adds roughly 100-300 ms). Default 200.
+* ``STACKCHAN_VOICE_ECHO_TAIL_MS``: how long after PC playback closes the
+  robot's microphone may still hear it (see :func:`speaker_audible`).
+  Default 200.
 
 Playback uses miniaudio, which the ``tts-irodori`` / ``tts-elevenlabs``
 extras already install (or ``tts-speaker`` on its own).
@@ -28,6 +31,7 @@ import asyncio
 import logging
 import os
 import sys
+import threading
 import time
 from collections.abc import Generator
 from typing import Any, Literal
@@ -38,6 +42,8 @@ OUTPUT_ENV = "STACKCHAN_TTS_OUTPUT"
 SPEAKER_ENV = "STACKCHAN_TTS_SPEAKER"
 DELAY_ENV = "STACKCHAN_TTS_SPEAKER_DELAY_MS"
 DEFAULT_DELAY_MS = 200
+ECHO_TAIL_ENV = "STACKCHAN_VOICE_ECHO_TAIL_MS"
+DEFAULT_ECHO_TAIL_MS = 200
 
 TtsOutput = Literal["device", "speaker", "both"]
 _OUTPUTS: tuple[TtsOutput, ...] = ("device", "speaker", "both")
@@ -70,6 +76,48 @@ def speaker_delay_s() -> float:
         logger.warning("%s=%r is not an integer; using %d", DELAY_ENV, raw, DEFAULT_DELAY_MS)
         value = DEFAULT_DELAY_MS
     return max(0, min(value, 2000)) / 1000.0
+
+
+def echo_tail_s() -> float:
+    raw = (os.getenv(ECHO_TAIL_ENV) or "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_ECHO_TAIL_MS
+    except ValueError:
+        logger.warning("%s=%r is not an integer; using %d", ECHO_TAIL_ENV, raw, DEFAULT_ECHO_TAIL_MS)
+        value = DEFAULT_ECHO_TAIL_MS
+    return max(0, min(value, 2000)) / 1000.0
+
+
+# PC playback the robot's microphone may hear. The device keeps its
+# microphone off only while it is told it speaks, but a Bluetooth speaker
+# plays the end of the speech after that, and the recogniser then turns
+# the echo into words (sometimes the robot's own name). Voice mode replaces
+# the microphone audio with silence while this says the speaker is audible.
+_audible_lock = threading.Lock()
+_open_playbacks = 0
+_audible_until = 0.0  # time.monotonic()
+
+
+def speaker_audible(now: float | None = None) -> bool:
+    """Whether PC speech is playing, or ended less than the echo tail ago."""
+    if now is None:
+        now = time.monotonic()
+    with _audible_lock:
+        return _open_playbacks > 0 or now < _audible_until
+
+
+def _playback_opened() -> None:
+    global _open_playbacks
+    with _audible_lock:
+        _open_playbacks += 1
+
+
+def _playback_closed() -> None:
+    global _open_playbacks, _audible_until
+    tail = echo_tail_s()
+    with _audible_lock:
+        _open_playbacks = max(0, _open_playbacks - 1)
+        _audible_until = max(_audible_until, time.monotonic() + tail)
 
 
 def list_output_devices() -> list[str]:
@@ -129,6 +177,11 @@ class SpeakerPlayback:
         self._device: Any = None
         self._devices: Any = None  # keeps the device id's owner alive
         self._started_at: float | None = None
+        self._audible = False  # counted in speaker_audible()
+        # start() may run in a thread while close() runs on the event loop
+        # (a cancelled say); a playback closed first must not start after.
+        self._state_lock = threading.Lock()
+        self._closed = False
 
     @property
     def lead_in_s(self) -> float:
@@ -142,21 +195,31 @@ class SpeakerPlayback:
         """Open the output and start playing. Raises when it cannot."""
         import miniaudio
 
-        device_id = None
-        if self._device_name:
-            self._devices, device_id = _find_device(self._device_name)
-        self._device = miniaudio.PlaybackDevice(
-            output_format=miniaudio.SampleFormat.SIGNED16,
-            nchannels=1,
-            sample_rate=self._sample_rate,
-            device_id=device_id,
-            app_name="stackchan-mcp",
-        )
-        feed = _feed(self._samples)
-        next(feed)
-        self._device.start(feed)
-        # Monotonic clock, not the event loop's: start() may run in a thread.
-        self._started_at = time.monotonic()
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("speaker playback was closed before it started")
+            device_id = None
+            if self._device_name:
+                self._devices, device_id = _find_device(self._device_name)
+            self._device = miniaudio.PlaybackDevice(
+                output_format=miniaudio.SampleFormat.SIGNED16,
+                nchannels=1,
+                sample_rate=self._sample_rate,
+                device_id=device_id,
+                app_name="stackchan-mcp",
+            )
+            feed = _feed(self._samples)
+            next(feed)
+            _playback_opened()
+            self._audible = True
+            try:
+                self._device.start(feed)
+            except BaseException:
+                # The caller does not close a playback that failed to start.
+                self._close_locked()
+                raise
+            # Monotonic clock, not the event loop's: start() may run in a thread.
+            self._started_at = time.monotonic()
 
     async def wait(self) -> None:
         """Return once the speech has played out (plus a short tail)."""
@@ -168,6 +231,11 @@ class SpeakerPlayback:
             await asyncio.sleep(remaining)
 
     def close(self) -> None:
+        with self._state_lock:
+            self._closed = True
+            self._close_locked()
+
+    def _close_locked(self) -> None:
         device, self._device = self._device, None
         if device is not None:
             try:
@@ -175,3 +243,6 @@ class SpeakerPlayback:
             except Exception as exc:  # pragma: no cover - best effort
                 logger.debug("speaker close failed: %s", exc)
         self._devices = None
+        if self._audible:
+            self._audible = False
+            _playback_closed()

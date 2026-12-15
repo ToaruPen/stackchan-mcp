@@ -134,6 +134,19 @@ face-follow = [
     "onnxruntime>=1.20",
     "Pillow>=10.0",
 ]
+# Face follow on an NVIDIA GPU (inference ~10 ms instead of ~90 ms on a CPU).
+# Replaces `face-follow`: onnxruntime-gpu installs the same `onnxruntime`
+# package, so the two extras cannot be combined. 1.26 is the last line built
+# for CUDA 12 / cuDNN 9, the same runtime `stt-faster-whisper-cuda` uses; the
+# `cuda`/`cudnn` extras pull NVIDIA's wheels, loaded at model load by
+# `onnxruntime.preload_dlls()`. Falls back to the CPU when no GPU is usable.
+face-follow-cuda = [
+    "numpy>=1.26",
+    "Pillow>=10.0",
+    "onnxruntime-gpu[cuda,cudnn]>=1.21,<1.27; sys_platform == 'win32' or sys_platform == 'linux'",
+    # 12.9.3 dropped Windows wheels; stay on the last line that ships them.
+    "nvidia-cublas-cu12>=12,<12.9.3; sys_platform == 'win32' or sys_platform == 'linux'",
+]
 
 [project.urls]
 Homepage = "https://github.com/kisaragi-mochi/stackchan-mcp"
@@ -148,6 +161,12 @@ dev = [
     "pytest",
     "pytest-asyncio",
     "ruff>=0.15.12",
+]
+
+[tool.uv]
+# onnxruntime and onnxruntime-gpu both install the `onnxruntime` package.
+conflicts = [
+    [{ extra = "face-follow" }, { extra = "face-follow-cuda" }],
 ]
 
 [build-system]

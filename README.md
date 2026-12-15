@@ -49,7 +49,7 @@ This repository is a monorepo.
 |---|---|---|
 | `get_status` | Gateway connection state | ✅ |
 | `get_device_info` | ESP32 device state (battery / volume / WiFi / etc.) | ✅ |
-| `take_photo(question?)` | Capture a frame, save as JPEG, return the path + inline image block | ✅ |
+| `take_photo(question?)` | Capture a frame, save as JPEG, return the path + inline image block. While the camera stream runs (face follow), the next streamed frame is used | ✅ |
 | `camera_stream(action, fps?, quality?)` | Reference-count an in-memory latest-JPEG stream (`start` / `stop` / `status`). No frame is written to disk. | ✅ |
 | `stackchan_face_follow(action)` | Start, inspect, or stop gateway-owned face follow (`start` / `status` / `stop`). Camera frames, PINTO inference, the controller, and the latest-only head lane stay inside `stackchan-mcp`; the MCP host does not embed them. Requires the `[face-follow]` extra and `STACKCHAN_FACE_FOLLOW_MODEL`. | ✅ |
 | `set_volume(volume)` | Speaker volume (0-100) | ✅ |
@@ -79,6 +79,7 @@ This repository is a monorepo.
 | `stackchan_follow_pose_stream(action, url, ...)` | Subscribe to an arbitrary external WebSocket pose-stream and drive the head to follow incoming `yaw` / `pitch` frames 1:1 within the SCS0009 working range. `action` switches between `start` / `stop` / `status`. Includes per-axis flip, pitch-center offset, downsample rate cap, angular-velocity clamp, and reconnect with exponential backoff; the initial pose is seeded from the device so the angular-velocity clamp is anchored at the real servo position from the first frame. The upstream server's protocol (zero-offset commands, source dispatching, transport) is intentionally outside this gateway's scope. | ✅ |
 | `upgrade_firmware(firmware_path, timeout?)` | Flash a local `xiaozhi.bin` to the device over Wi-Fi, no USB cable. The gateway refuses files that are not an ESP32-S3 `xiaozhi` image for this board with a valid SHA-256 that fits the OTA slot, before contacting the device; then serves it once from a random short-lived URL, waits for the reboot and confirms the running image. See [Updating over Wi-Fi](#updating-over-wi-fi-no-usb). | ✅ |
 | `stackchan_follow_led_stream(action, url, target, ...)` | Subscribe to an arbitrary external WebSocket LED-frame stream and forward validated `colors` frames to either the built-in 12-LED base ring or a Port B WS2812 strip. `event` frames bypass the rate gate; `continuous` frames are capped by `max_fps`. | ✅ |
+| `music_play(query?, video_id?)` / `music_control(action, volume?)` / `music_now_playing()` | Play and control YouTube Music on the PC through Pear Desktop; the music is turned down while the robot is talked to. See [Play YouTube Music](#optional-play-youtube-music-pear-desktop). | ✅ |
 
 See `gateway/README.md` for full schemas.
 
@@ -464,6 +465,32 @@ uv tool install 'stackchan-mcp[face-follow]'
 export STACKCHAN_FACE_FOLLOW_MODEL=/absolute/path/to/model.onnx
 ```
 
+Two PINTO model families work, told apart by the file name:
+
+- YOLO Wholebody (file names contain `wholebody`), for example
+  `yolov9_s_wholebody34_post_0100_1x3x640x640.onnx` (29 MB, MIT) from the
+  `wholebody25` release of [PINTO0309/YOLO](https://github.com/PINTO0309/YOLO/releases).
+  Newer and more accurate than 441; the S size takes about 90 ms per frame on
+  a desktop CPU. Use a `*_post_*` export: those return final boxes.
+- 441 YOLOX-Body-Head-Hand-Face, for example
+  `yolox_s_body_head_hand_face_dist_0189_0.4952_post_1x3x256x320.onnx`.
+
+Face follow saves battery when nobody is around. After 20 s without a head or
+face, once the head is back home, it releases the head lane (no servo
+commands, so the screen can time out) and drops the camera to 2 fps with the
+device Wi-Fi in light power save (kept awake instead when that loses most
+frames). A head or face in two of those frames within 4 s brings it back to full speed (10 fps, Wi-Fi power save off).
+`stackchan_face_follow` status reports this under `power`. Frames are JPEG
+quality 40: at 60, while voice mode streamed microphone audio, about 70% of
+frames arrived broken.
+
+With an NVIDIA GPU, install `[face-follow-cuda]` instead of `[face-follow]`
+(they cannot be combined): inference drops from about 90 ms to about 20 ms
+per frame on an RTX 4070 (about 55 ms when the GPU stays in a low clock state
+at 10 frames per second), using the same CUDA 12 / cuDNN 9 wheels as
+`stt-faster-whisper-cuda`. `STACKCHAN_FACE_FOLLOW_DEVICE` is `auto` (GPU when
+available), `cpu` or `cuda`; detector status reports the `provider` in use.
+
 The gateway does not download a model or select a fallback automatically.
 GUI-launched MCP hosts may not inherit variables exported by your shell, so
 pass `STACKCHAN_FACE_FOLLOW_MODEL` in the MCP server's `env` block as shown
@@ -785,6 +812,7 @@ firmware plays aloud as well). Install the `tts-speaker` extra
 | `STACKCHAN_TTS_OUTPUT` | `device` | `device` (the robot), `speaker` (the PC speaker; the robot lip-syncs) or `both`. |
 | `STACKCHAN_TTS_SPEAKER` | _(system default output)_ | Part of the PC output's name, case-insensitive (for example `PartyBox`). |
 | `STACKCHAN_TTS_SPEAKER_DELAY_MS` | `200` | How long the robot's mouth waits after the speaker starts, to make up for the speaker's latency (Bluetooth adds roughly 100–300 ms). |
+| `STACKCHAN_VOICE_ECHO_TAIL_MS` | `200` | Voice mode: how long after PC speaker playback ends the microphone stays silenced, so the robot does not hear its own speech. Raise it if the robot still answers itself. |
 
 If the speaker cannot be opened (not connected, name not found), the robot
 speaks aloud as usual and the gateway logs why. Touching the robot or its
@@ -857,7 +885,7 @@ the `listen` API.
 
 ### Optional: always-on voice mode (wake phrase)
 
-Voice mode keeps the robot's microphone open and streams it to an STT engine. It waits for the robot's name. When someone says "スタックチャン、今日の天気は？", or the name and then a request within 8 seconds, the request is POSTed as JSON to a hook URL. Whatever answers it can reply with `say`, for example a local agent that asks Claude Code. The face shows "surprised" when the name is heard and "thinking" while the request is handled. Speech that finishes while the robot is talking is ignored, so it does not answer itself. Only a name used as a call counts. It must open the utterance (optionally after a filler like はい or ねえ) without a particle after it, or be followed by a pause, so "スタックチャンって知ってる？" is ignored. A name misheard by one sound (スタッフちゃん) is accepted under the same rule. `voice_mode_status` lists recent utterances (`recent`) and every wake (`wake_log`) with the name as heard.
+Voice mode keeps the robot's microphone open and streams it to an STT engine. It waits for the robot's name. When someone says "スタックチャン、今日の天気は？", or the name and then a request within 8 seconds, the request is POSTed as JSON to a hook URL. Whatever answers it can reply with `say`, for example a local agent that asks Claude Code. Voice mode has no reactions of its own: the face, words and moves are left to that agent. Speech that finishes while the robot is talking is ignored, so it does not answer itself. Only a name used as a call counts. It must open the utterance (optionally after a filler like はい or ねえ) without a particle after it, or be followed by a pause, so "スタックチャンって知ってる？" is ignored. A name misheard by one sound (スタッフちゃん) is accepted under the same rule. `voice_mode_status` lists recent utterances (`recent`) and every wake (`wake_log`) with the name as heard.
 
 Voice mode is engine-agnostic. It uses the gateway's STT engine registry through one streaming interface (`stackchan_mcp.stt.open_utterance_stream`):
 
@@ -873,7 +901,7 @@ The same Soniox engine also works for `listen(engine="soniox")`.
 | `STACKCHAN_VOICE_STT_MODEL` | engine default | Engine-specific model |
 | `STACKCHAN_VOICE_ALWAYS_STREAM` | unset | By default a streaming engine's connection opens only while someone is talking. This is an energy gate with 0.5 s pre-roll that closes 2 s after speech, so Soniox bills only for talking time. Set `1` to keep the connection open all the time |
 | `STACKCHAN_VOICE_CONVERSATION_S` | `20` | After the robot answers a request, the next utterance within this many seconds is taken as a request without its name. `0` turns it off |
-| `STACKCHAN_VOICE_ACK_PHRASES` | `うん！,えっとね` | Short phrases the robot says at once when called, while the reply is being made (synthesised once at start, so they play without delay). `off` turns them off |
+| `STACKCHAN_VOICE_ACK_PHRASES` | (none) | Comma-separated phrases the robot says at once when called, in turn, while the agent makes its reply (synthesised once at start, so they play without delay). They do not depend on what was said |
 | `STACKCHAN_VOICE_ENDPOINT_MS` | engine default (Soniox 1000) | How long a pause ends an utterance. Lower answers sooner but may cut a sentence at a pause |
 | `STACKCHAN_VOICE_WAKE_WORDS` | `スタックチャン,スタックちゃん,すたっくちゃん,stackchan,stack chan` | Comma-separated names |
 | `STACKCHAN_VOICE_HOOK_URL` | unset | Receives `{"type": "voice_command", "text", "utterance", "engine", "device_id", "at"}` |
@@ -881,6 +909,71 @@ The same Soniox engine also works for `listen(engine="soniox")`.
 | `SONIOX_API_KEY` | unset | Soniox API key; `STACKCHAN_SONIOX_MODEL` picks the model (default `stt-rt-v6`) |
 
 Tools: `voice_mode_start` (optional `engine`, `wake_words`, `restart`), `voice_mode_stop`, `voice_mode_status`. While voice mode holds the microphone, `listen()` and beat mode are refused.
+
+#### Microphone relay for realtime voice agents
+
+A realtime voice agent (one that talks to a speech-to-speech model) needs the microphone as a live stream, not finished utterances. The HTTP daemon serves it on the WebSocket `ws://<host>:<port>/voice/relay`, with the same Host/Origin checks and bearer token as `/mcp`. While a client is connected, the gateway keeps the device microphone open and sends:
+
+- binary messages: PCM, signed 16-bit little-endian, mono, 16 kHz, one per 60 ms device frame;
+- text messages (JSON): `{"type": "hello", "sample_rate", "channels", "format"}` once, then `{"type": "speaking", "active": true|false}` when the robot starts or stops talking.
+
+The agent answers with `say` as usual. The relay is half duplex: the device does not listen while it plays speech, and the `speaking` events let the agent hold its input meanwhile (a PC speaker still reaches the microphone). One client at a time; a second gets close code 4409. Voice mode pauses while a client is connected and resumes when it leaves, and autonomous speech stays quiet.
+
+In a room where people talk all the time, a speech-to-speech model's own turn detection may never find the end of a turn. Connect with `?mode=commands` instead: no audio is sent, voice mode keeps the microphone and its wake phrase, and each request it hears is sent to the agent as `{"type": "voice_command", "text", "utterance"}` instead of to `STACKCHAN_VOICE_HOOK_URL`. The `hello` message is `{"type": "hello", "mode": "commands"}` and `speaking` events still arrive. Voice mode is started for the session if it was not running.
+
+### Optional: autonomy (turn to faces, talk unprompted)
+
+With autonomy on, the gateway does the following by itself:
+
+- While a device is connected, it keeps face follow (`stackchan_face_follow`) running, so the robot turns its head towards a face it sees. Face follow is restarted when the device reconnects. This needs `STACKCHAN_FACE_FOLLOW_MODEL` and the `[face-follow]` extra (see the face-follow setup). Without a model, autonomy skips face follow and only talks.
+- When a face shows up after nobody was seen for a while, it greets the person.
+- Every few minutes it says something on its own. While face follow is running, it does so only if a face was seen recently.
+
+The voice hook decides what to say when a hook URL is set. The gateway POSTs `{"type": "autonomous_speech", "reason": "face_seen" | "idle", "prompt", "face_visible", "device_id", "at"}`, and the receiver writes a reply from `prompt` (a description of the situation) and speaks it with `say`. The payload carries no `text`, so receivers that handle only `voice_command` ignore it. Without a hook the robot has no lines of its own: it only follows faces. The robot stays quiet while it is talking, and for 45 s after someone spoke to it or it spoke.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `STACKCHAN_AUTONOMY` | unset | `on` starts autonomy with the gateway |
+| `STACKCHAN_AUTONOMY_SPEECH` | `auto` | `auto` or `hook` (the hook when one is set), or `off` (face follow only) |
+| `STACKCHAN_AUTONOMY_FACE_FOLLOW` | `on` | `off` leaves face follow alone |
+| `STACKCHAN_AUTONOMY_GREET` | `on` | `off` turns greetings off |
+| `STACKCHAN_AUTONOMY_ABSENT_S` | `60` | Greet only a face that shows up after nobody was seen for longer than this many seconds |
+| `STACKCHAN_AUTONOMY_GREET_COOLDOWN_S` | `300` | Minimum seconds between greetings |
+| `STACKCHAN_AUTONOMY_CHATTER_MIN_S` / `_MAX_S` | `300` / `900` | Seconds between unprompted talk, picked at random in this range. `0` turns it off |
+| `STACKCHAN_AUTONOMY_CHATTER_NEEDS_FACE` | `on` | `off` lets the robot talk even when no face was seen |
+| `STACKCHAN_AUTONOMY_HOOK_URL` | `STACKCHAN_VOICE_HOOK_URL` | Send autonomous speech to a different URL |
+
+Tools: `autonomy_start` (optional `restart`), `autonomy_stop`, `autonomy_status`. Stopping autonomy stops the face follow it started. While autonomy is on, stopping face follow with `stackchan_face_follow(action="stop")` does not last: autonomy starts it again.
+
+### Optional: play YouTube Music (Pear Desktop)
+
+Ask the robot for a song and it plays on the PC. The gateway controls [Pear Desktop](https://github.com/pear-devs/pear-desktop) (formerly th-ch/youtube-music, MIT), a desktop app that wraps the official YouTube Music web player. Playback runs in your own signed-in session, so YouTube Music Premium works as usual, and the sound comes from the PC's output device, not the robot. The gateway never handles your Google account or downloads audio.
+
+Setup, on the PC that runs the gateway:
+
+1. Install Pear Desktop (Windows: `winget install th-ch.YouTubeMusic`) and sign in to YouTube Music.
+2. Turn on **Plugins > API Server**. The default port is 26538. Setting its hostname to `127.0.0.1` keeps other machines on the LAN from controlling it.
+3. Restart the gateway. The first music command opens an allow/deny dialog in Pear Desktop for the client `stackchan-mcp`; allow it once. The gateway keeps the token in `~/.stackchan/pear-desktop-token.json`, so a restart does not ask again. Turning the music down for a conversation never opens the dialog: it starts working after the first music command.
+
+| Tool | What it does |
+|---|---|
+| `music_play(query?, video_id?)` | Search songs and play the top hit now, or play `video_id`. With neither, resume. Returns the title and the artist / album / length line, so the robot can say what it started. |
+| `music_control(action, volume?)` | `pause`, `resume`, `toggle`, `next`, `previous` (the song before; YouTube Music's own button only restarts a song that has played a few seconds, so the gateway presses it twice then), `mute` (toggles), or `volume` with `volume` 0-100 (the player's volume slider). |
+| `music_now_playing()` | Title, artist, album, `videoId`, `isPaused`, `elapsedSeconds`, `songDuration`, `url`, `player_volume`, `muted`. |
+
+`player_volume` is the player's own level, which YouTube Music derives from the slider on a curve: slider 60 reads about 29, and 100 reads 100. When YouTube Music plays music videos, `videoId` can be the video version of the song `music_play` queued. After the queue runs out and a song is replayed, `isPaused` can stay `true` while the song plays.
+
+While voice mode is on, the music is turned down when someone calls the robot or asks for something, stays down while the reply is being made and while the robot talks, and comes back to its previous level shortly after the reply. If the volume is set while the music is down, the new level is kept. When Pear Desktop is not running, nothing happens. The music goes down only after the recogniser has finished the request, so it is still at full volume while the first words are spoken.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `STACKCHAN_MUSIC_URL` | `http://127.0.0.1:26538` | Pear Desktop API Server |
+| `STACKCHAN_MUSIC_CLIENT_ID` | `stackchan-mcp` | Client id the gateway asks Pear Desktop to allow |
+| `STACKCHAN_MUSIC_TOKEN_FILE` | `~/.stackchan/pear-desktop-token.json` | Where the token Pear Desktop hands out is kept across restarts |
+| `STACKCHAN_MUSIC_DUCK` | on | `off` keeps the music level while the robot is talked to |
+| `STACKCHAN_MUSIC_DUCK_LEVEL` | `30` | Volume slider value while the music is down (30 is about a twelfth of full loudness) |
+| `STACKCHAN_MUSIC_DUCK_RELEASE_S` | `1.5` | Seconds after the robot stops talking before the music comes back |
+| `STACKCHAN_MUSIC_DUCK_REPLY_WAIT_S` | `20` | Longest time the music stays down after a request when no reply is spoken |
 
 ### 6. Optional: enable event notifications
 
