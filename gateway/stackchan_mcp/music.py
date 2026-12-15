@@ -10,6 +10,8 @@ Setup on the PC that runs Pear Desktop: Plugins > API Server, turn it on.
 The plugin listens on port 26538 by default. With the default
 "authorize at first" strategy, the first request from the gateway opens an
 allow/deny dialog in Pear Desktop; once allowed, the client id is remembered.
+The token Pear Desktop hands out is kept in ``~/.stackchan/pear-desktop-token.json``
+so a restarted gateway does not need to authorize again.
 
 Settings:
 
@@ -22,6 +24,7 @@ Settings:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from collections.abc import Callable, Iterator
@@ -36,6 +39,7 @@ CLIENT_ID_ENV = "STACKCHAN_MUSIC_CLIENT_ID"
 DEFAULT_URL = "http://127.0.0.1:26538"
 DEFAULT_CLIENT_ID = "stackchan-mcp"
 API_PREFIX = "/api/v1"
+DEFAULT_TOKEN_FILE = os.path.join("~", ".stackchan", "pear-desktop-token.json")
 
 #: YouTube Music search ``params`` for the "Songs" filter (same value as
 #: ytmusicapi's ``get_search_params("songs", None, False)``).
@@ -125,8 +129,22 @@ def remove_volume_listener(listener: Callable[[], None]) -> None:
         _volume_listeners.remove(listener)
 
 
+#: Reports the music duck while voice mode has the music turned down, so
+#: ``now_playing`` can say which slider value the music returns to.
+_duck_state: Callable[[], dict[str, Any] | None] | None = None
+
+
+def set_duck_state_provider(provider: Callable[[], dict[str, Any] | None] | None) -> None:
+    global _duck_state
+    _duck_state = provider
+
+
 class MusicError(RuntimeError):
     """A music command failed; the message is meant for the MCP caller."""
+
+
+class MusicNotAuthorized(MusicError):
+    """Pear Desktop wants authorization and the caller asked not to prompt."""
 
 
 def _walk_renderers(node: Any, key: str) -> Iterator[dict[str, Any]]:
@@ -211,16 +229,49 @@ class PearMusicClient:
         auth_timeout_s: float = 120.0,
         queue_wait_s: float = 4.0,
         poll_interval_s: float = 0.25,
+        token_file: str | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.client_id = client_id
+        self._token_file = os.path.expanduser(token_file) if token_file else None
         self._timeout = aiohttp.ClientTimeout(total=timeout_s)
         # The first authorization waits for a click in Pear Desktop's dialog.
         self._auth_timeout = aiohttp.ClientTimeout(total=auth_timeout_s)
         self._queue_wait_s = queue_wait_s
         self._poll_interval_s = poll_interval_s
-        self._token: str | None = None
+        self._token: str | None = self._load_token()
         self._auth_lock = asyncio.Lock()
+
+    # -- token ------------------------------------------------------------
+
+    def _load_token(self) -> str | None:
+        if not self._token_file:
+            return None
+        try:
+            with open(self._token_file, encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            return None
+        if (
+            isinstance(saved, dict)
+            and saved.get("base_url") == self.base_url
+            and saved.get("client_id") == self.client_id
+            and isinstance(saved.get("token"), str)
+        ):
+            return saved["token"]
+        return None
+
+    def _save_token(self, token: str) -> None:
+        if not self._token_file:
+            return
+        try:
+            os.makedirs(os.path.dirname(self._token_file), exist_ok=True)
+            with open(self._token_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"base_url": self.base_url, "client_id": self.client_id, "token": token}, f
+                )
+        except OSError as exc:  # the token still works for this run
+            logger.debug("could not save the Pear Desktop token: %s", exc)
 
     # -- HTTP -------------------------------------------------------------
 
@@ -254,10 +305,17 @@ class PearMusicClient:
             if not isinstance(token, str) or not token:
                 raise MusicError("POST /auth returned no accessToken")
             self._token = token
+            self._save_token(token)
 
     async def _request(
-        self, method: str, path: str, payload: dict[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        authorize: bool = True,
     ) -> Any:
+        """Call the API; ``authorize=False`` never opens Pear's allow dialog."""
         url = f"{self.base_url}{API_PREFIX}{path}"
         for attempt in range(2):
             token = self._token
@@ -287,6 +345,11 @@ class PearMusicClient:
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 raise self._unreachable(exc) from exc
             if unauthorized:
+                if not authorize:
+                    raise MusicNotAuthorized(
+                        f"{method} {path}: Pear Desktop has not authorized "
+                        f"'{self.client_id}' yet"
+                    )
                 await self._authorize(token)
         raise MusicError(f"{method} {path} -> HTTP 401 after authorizing")
 
@@ -345,10 +408,10 @@ class PearMusicClient:
         await self._request("POST", "/play")
         return {"action": "play", "video_id": video_id, **track}
 
-    async def set_volume(self, volume: int) -> int:
+    async def set_volume(self, volume: int, *, authorize: bool = True) -> int:
         """Move the volume slider (0-100) without notifying volume listeners."""
         level = max(0, min(100, int(volume)))
-        await self._request("POST", "/volume", {"volume": level})
+        await self._request("POST", "/volume", {"volume": level}, authorize=authorize)
         return level
 
     async def control(self, action: str, volume: int | None = None) -> dict[str, Any]:
@@ -380,15 +443,15 @@ class PearMusicClient:
         elapsed = song.get("elapsedSeconds") if isinstance(song, dict) else None
         return float(elapsed) if isinstance(elapsed, (int, float)) else 0.0
 
-    async def now_playing(self) -> dict[str, Any]:
-        song = await self._request("GET", "/song")
+    async def now_playing(self, *, authorize: bool = True) -> dict[str, Any]:
+        song = await self._request("GET", "/song", authorize=authorize)
         if not isinstance(song, dict):
             result: dict[str, Any] = {"playing": False}
         else:
             result = {k: song[k] for k in _NOW_PLAYING_FIELDS if k in song}
             result["playing"] = not song.get("isPaused", False)
         try:
-            volume = await self._request("GET", "/volume")
+            volume = await self._request("GET", "/volume", authorize=authorize)
         except MusicError as exc:
             logger.debug("music volume read failed: %s", exc)
             volume = None
@@ -398,6 +461,11 @@ class PearMusicClient:
             # player on a curve, so slider 60 reads back as about 29.
             result["player_volume"] = volume.get("state")
             result["muted"] = volume.get("isMuted")
+        duck = _duck_state() if _duck_state is not None else None
+        if duck:
+            # The player reads low while voice mode has the music down; this
+            # is the slider value it goes back to, the level the user hears.
+            result.update(duck)
         return result
 
 
@@ -414,7 +482,7 @@ def get_music_client() -> PearMusicClient:
         or _client.base_url != base_url.rstrip("/")
         or _client.client_id != client_id
     ):
-        _client = PearMusicClient(base_url, client_id)
+        _client = PearMusicClient(base_url, client_id, token_file=DEFAULT_TOKEN_FILE)
     return _client
 
 

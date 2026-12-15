@@ -3386,8 +3386,8 @@ def create_server(notify_config: NotifyConfig | None = None) -> StackChanServer:
                     "turns to faces it sees, greets a person who shows up "
                     "after nobody was around, and talks unprompted every few "
                     "minutes. Speech goes through STACKCHAN_VOICE_HOOK_URL as "
-                    "{\"type\": \"autonomous_speech\"} when a hook is set, "
-                    "otherwise a built-in phrase is spoken. Settings come from "
+                    "{\"type\": \"autonomous_speech\"}; without a hook the robot "
+                    "says nothing and only follows faces. Settings come from "
                     "STACKCHAN_AUTONOMY_* environment variables."
                 ),
                 inputSchema={
@@ -3486,7 +3486,11 @@ def create_server(notify_config: NotifyConfig | None = None) -> StackChanServer:
                     "100 reads 100. videoId can be the music video of the "
                     "song music_play queued, when YouTube Music plays videos. "
                     "isPaused can stay true while a song plays after the queue "
-                    "ran out and was replayed; elapsedSeconds still advances."
+                    "ran out and was replayed; elapsedSeconds still advances. "
+                    "While voice mode has the music turned down for the "
+                    "conversation, ducked is true and restore_slider is the "
+                    "slider value it returns to: base a relative change "
+                    "(louder, quieter) on restore_slider, not player_volume."
                 ),
                 inputSchema={"type": "object", "properties": {}},
             ),

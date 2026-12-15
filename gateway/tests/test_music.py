@@ -234,6 +234,46 @@ async def test_control_volume_is_clamped_and_unknown_action_rejected(pear: FakeP
 
 
 @pytest.mark.asyncio
+async def test_unauthorized_call_without_prompting_raises(pear: FakePear) -> None:
+    client = _client(pear)
+    with pytest.raises(music.MusicNotAuthorized):
+        await client.now_playing(authorize=False)
+    assert pear.auth_requests == 0  # no allow dialog in Pear Desktop
+    await client.now_playing()  # an ordinary command authorizes
+    assert pear.auth_requests == 1
+    await client.set_volume(20, authorize=False)  # the token now works
+    assert ("POST", "/volume", {"volume": 20}) in pear.calls
+
+
+@pytest.mark.asyncio
+async def test_token_is_kept_across_clients(pear: FakePear, tmp_path) -> None:
+    token_file = str(tmp_path / "token.json")
+    first = PearMusicClient(pear.base_url, token_file=token_file)
+    await first.now_playing()
+    assert pear.auth_requests == 1
+    second = PearMusicClient(pear.base_url, token_file=token_file)
+    await second.now_playing(authorize=False)  # a restarted gateway
+    assert pear.auth_requests == 1
+    other = PearMusicClient(pear.base_url, "someone-else", token_file=token_file)
+    with pytest.raises(music.MusicNotAuthorized):
+        await other.now_playing(authorize=False)
+
+
+@pytest.mark.asyncio
+async def test_now_playing_includes_the_duck_state(pear: FakePear) -> None:
+    client = _client(pear)
+    pear.song = {"title": "now", "isPaused": False}
+    music.set_duck_state_provider(lambda: {"ducked": True, "restore_slider": 70})
+    try:
+        result = await client.now_playing()
+    finally:
+        music.set_duck_state_provider(None)
+    assert result["ducked"] is True
+    assert result["restore_slider"] == 70
+    assert "ducked" not in await client.now_playing()
+
+
+@pytest.mark.asyncio
 async def test_previous_presses_twice_once_the_song_has_played(pear: FakePear, monkeypatch) -> None:
     monkeypatch.setattr(music, "PREVIOUS_SECOND_PRESS_DELAY_S", 0)
     client = _client(pear)

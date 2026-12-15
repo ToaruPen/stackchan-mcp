@@ -80,6 +80,8 @@ documented-only.
   30 s, voice mode restarted it, and the "listening" cue played on each
   restart opened a speech-to-text stream about every 33 s, billed even in an
   empty room.
+- Stopping voice mode no longer sends the device a listen stop while another
+  capture (`listen`) holds the microphone; voice mode was only waiting for it.
 - Voice mode no longer reacts on its own: it does not change the face when
   the robot's name is heard ("surprised") or while a request is handled
   ("thinking"). The face, words and moves are left to the agent behind the
@@ -212,7 +214,11 @@ documented-only.
 - Voice mode turns the music down (volume slider 30) when the robot is called
   or given a request, keeps it down while the reply is made and while the
   robot talks, and restores the previous slider value 1.5 s after the reply.
-  A volume set meanwhile is kept. Settings: `STACKCHAN_MUSIC_DUCK`,
+  A volume set meanwhile is kept. Ducking never opens Pear Desktop's allow
+  dialog; the token from the first music command is kept in
+  `~/.stackchan/pear-desktop-token.json` across restarts. While the music is
+  down, `music_now_playing` adds `ducked` and `restore_slider`. Settings:
+  `STACKCHAN_MUSIC_DUCK`,
   `STACKCHAN_MUSIC_DUCK_LEVEL`, `STACKCHAN_MUSIC_DUCK_RELEASE_S`,
   `STACKCHAN_MUSIC_DUCK_REPLY_WAIT_S`. `voice_mode_status` adds `music_duck`.
 

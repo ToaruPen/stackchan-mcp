@@ -862,7 +862,7 @@ Vosk・whisper.cpp・他のクラウドサービス等を `listen` API を変え
 
 1. Pear Desktop をインストールし（Windows なら `winget install th-ch.YouTubeMusic`）、YouTube Music にログインします。
 2. **プラグイン > API Server** をオンにします。既定のポートは 26538 です。ホスト名を `127.0.0.1` にすると、LAN のほかの機器からは操作できなくなります。
-3. ゲートウェイを再起動します。最初の音楽コマンドで、Pear Desktop にクライアント `stackchan-mcp` を許可するかのダイアログが出るので、一度だけ許可します。
+3. ゲートウェイを再起動します。最初の音楽コマンドで、Pear Desktop にクライアント `stackchan-mcp` を許可するかのダイアログが出るので、一度だけ許可します。トークンは `~/.stackchan/pear-desktop-token.json` に保存するので、再起動しても聞き直しません。会話中に音楽を下げる処理はダイアログを出さず、最初の音楽コマンドのあとから働きます。
 
 | ツール | 内容 |
 |---|---|

@@ -29,14 +29,22 @@ class FakeClient:
         }
         self.volumes: list[int] = []
         self.fail = False
+        self.authorize_flags: list[bool] = []
+        #: Runs inside set_volume, before it returns (to model a slow call).
+        self.during_set: Any = None
 
-    async def now_playing(self) -> dict[str, Any]:
+    async def now_playing(self, *, authorize: bool = True) -> dict[str, Any]:
+        self.authorize_flags.append(authorize)
         if self.fail:
             raise MusicError("not reachable")
         return dict(self.state)
 
-    async def set_volume(self, volume: int) -> int:
+    async def set_volume(self, volume: int, *, authorize: bool = True) -> int:
+        self.authorize_flags.append(authorize)
         self.volumes.append(volume)
+        if self.during_set is not None:
+            hook, self.during_set = self.during_set, None
+            await hook()
         return volume
 
 
@@ -173,6 +181,60 @@ async def test_unreachable_pear_is_tried_once_per_hold() -> None:
     await ducker.tick(30.0)
     assert client.volumes == []
     assert ducker.last_error == "not reachable"
+
+
+@pytest.mark.asyncio
+async def test_ducking_never_asks_pear_for_authorization() -> None:
+    client = FakeClient()
+    ducker = make_ducker(client)
+    ducker.hold(0.0)
+    await ducker.tick(0.0)
+    await ducker.tick(25.0)
+    assert client.volumes == [30, 100]
+    assert client.authorize_flags and not any(client.authorize_flags)
+
+
+@pytest.mark.asyncio
+async def test_volume_set_while_the_duck_is_in_flight_is_kept() -> None:
+    client = FakeClient()
+    ducker = make_ducker(client)
+
+    async def user_sets_volume() -> None:
+        ducker.forget_restore()  # what music_control("volume") triggers
+
+    client.during_set = user_sets_volume
+    ducker.hold(0.0)
+    await ducker.tick(0.0)
+    await ducker.tick(25.0)
+    assert client.volumes == [30]  # nothing to restore over the user's level
+
+
+@pytest.mark.asyncio
+async def test_duck_cancelled_mid_call_still_restores() -> None:
+    client = FakeClient()
+    ducker = make_ducker(client)
+
+    async def cancelled() -> None:
+        raise asyncio.CancelledError
+
+    client.during_set = cancelled
+    ducker.hold(0.0)
+    with pytest.raises(asyncio.CancelledError):
+        await ducker.tick(0.0)
+    await ducker.restore()  # voice mode stopping
+    assert client.volumes == [30, 100]
+
+
+@pytest.mark.asyncio
+async def test_now_playing_reports_the_level_the_music_returns_to() -> None:
+    client = FakeClient()
+    ducker = make_ducker(client)
+    assert ducker.duck_state() is None
+    ducker.hold(0.0)
+    await ducker.tick(0.0)
+    assert ducker.duck_state() == {"ducked": True, "restore_slider": 100}
+    await ducker.tick(25.0)
+    assert ducker.duck_state() is None
 
 
 @pytest.mark.asyncio

@@ -12,7 +12,9 @@ Voice mode drives a :class:`MusicDucker`:
 The music is turned down only when it is louder than ``level`` and not
 muted. If someone sets the volume (``music_control``) while the music is
 down, that level is kept instead of the old one. When Pear Desktop is not
-running, ducking quietly does nothing.
+running, ducking quietly does nothing. Ducking never opens Pear Desktop's
+allow dialog: it works once a music command has authorized the gateway (the
+token is kept across restarts).
 
 Settings:
 
@@ -38,6 +40,7 @@ from .music import (
     MusicError,
     PearMusicClient,
     add_volume_listener,
+    set_duck_state_provider,
     get_music_client,
     remove_volume_listener,
     slider_for_player_volume,
@@ -134,8 +137,15 @@ class MusicDucker:
         elif not want_down and self._ducked:
             await self.restore()
 
+    def duck_state(self) -> dict[str, Any] | None:
+        """For ``now_playing``: the slider value the music goes back to."""
+        if not self._ducked or self._restore_to is None:
+            return None
+        return {"ducked": True, "restore_slider": self._restore_to}
+
     async def run(self, stop_event: asyncio.Event) -> None:
         add_volume_listener(self.forget_restore)
+        set_duck_state_provider(self.duck_state)
         loop = asyncio.get_running_loop()
         try:
             while not stop_event.is_set():
@@ -146,6 +156,7 @@ class MusicDucker:
                     pass
         finally:
             remove_volume_listener(self.forget_restore)
+            set_duck_state_provider(None)
 
     async def _duck(self) -> None:
         # Marked first so a failure is not retried on every tick of this hold.
@@ -155,15 +166,22 @@ class MusicDucker:
         try:
             # Paused music is turned down too: Pear Desktop's isPaused can stay
             # true while a song plays (after replaying from the queue's end).
-            state = await client.now_playing()
+            state = await client.now_playing(authorize=False)
             current = state.get("player_volume")
             if state.get("muted") or not isinstance(current, (int, float)):
                 return
             slider = slider_for_player_volume(current)
             if slider <= self._config.level:
                 return
-            await client.set_volume(self._config.level)
+            # Recorded before the call: a volume the user sets meanwhile
+            # (forget_restore) clears it, and a duck cancelled mid-call
+            # (voice mode stopping) still restores it.
             self._restore_to = slider
+            try:
+                await client.set_volume(self._config.level, authorize=False)
+            except MusicError:
+                self._restore_to = None
+                raise
             self.ducks += 1
             logger.info("music ducked: slider %d -> %d", slider, self._config.level)
         except MusicError as exc:
@@ -177,7 +195,7 @@ class MusicDucker:
         if target is None:
             return
         try:
-            await self._client_getter().set_volume(target)
+            await self._client_getter().set_volume(target, authorize=False)
             logger.info("music restored: slider %d", target)
         except MusicError as exc:
             self.last_error = str(exc)

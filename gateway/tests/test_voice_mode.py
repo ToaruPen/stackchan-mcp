@@ -74,6 +74,30 @@ async def test_name_only_then_follow_up(monkeypatch: pytest.MonkeyPatch) -> None
     assert mode._gateway.esp32.tool_calls == []
 
 
+@pytest.mark.asyncio
+async def test_stop_leaves_another_capture_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stackchan_mcp import audio_stream
+
+    mode, _ = make_mode(monkeypatch)
+    states: list[str] = []
+
+    async def send_listen_state(state: str, **_: Any) -> None:
+        states.append(state)
+
+    mode._gateway.esp32.send_listen_state = send_listen_state
+    mode._active = True
+    audio_stream.start_recording("s1", owner="listen-tool")
+    try:
+        await mode.stop()
+        assert states == []  # the listen() capture keeps the microphone
+        assert audio_stream.recording_owner() == "listen-tool"
+    finally:
+        audio_stream.stop_recording_if_owner("listen-tool")
+    mode._active = True
+    await mode.stop()
+    assert states == ["stop"]  # nobody else recording: the device stops
+
+
 def test_unknown_engine_is_rejected() -> None:
     with pytest.raises(ValueError, match="not available"):
         VoiceMode(FakeGateway(), VoiceModeConfig(engine="no-such-engine"))

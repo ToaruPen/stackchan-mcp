@@ -953,7 +953,7 @@ Setup, on the PC that runs the gateway:
 
 1. Install Pear Desktop (Windows: `winget install th-ch.YouTubeMusic`) and sign in to YouTube Music.
 2. Turn on **Plugins > API Server**. The default port is 26538. Setting its hostname to `127.0.0.1` keeps other machines on the LAN from controlling it.
-3. Restart the gateway. The first music command opens an allow/deny dialog in Pear Desktop for the client `stackchan-mcp`; allow it once.
+3. Restart the gateway. The first music command opens an allow/deny dialog in Pear Desktop for the client `stackchan-mcp`; allow it once. The gateway keeps the token in `~/.stackchan/pear-desktop-token.json`, so a restart does not ask again. Turning the music down for a conversation never opens the dialog: it starts working after the first music command.
 
 | Tool | What it does |
 |---|---|

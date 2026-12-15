@@ -490,10 +490,17 @@ class VoiceMode:
             return
         lock = getattr(self._gateway.esp32, "listen_lock", None)
         if lock is None:
-            await self._gateway.esp32.send_listen_state("stop")
+            await self._send_listen_stop_unlocked()
             return
         async with lock:
-            await self._gateway.esp32.send_listen_state("stop")
+            await self._send_listen_stop_unlocked()
+
+    async def _send_listen_stop_unlocked(self) -> None:
+        # Another capture (a listen() call) owns the microphone: voice mode
+        # was only waiting for it, and stopping the device would cut it off.
+        if is_recording() and recording_owner() != self._owner:
+            return
+        await self._gateway.esp32.send_listen_state("stop")
 
     def _enqueue_opus(self, frame: bytes) -> None:
         from ..tts.local_speaker import speaker_audible
